@@ -1,0 +1,23 @@
+- Emacs is installed at /home/augusto/.opt/emacs/src/emacs
+- T3 runs with `npx t3@latest`
+
+# egent.el
+- Private symbols start with `-`.  This is expanded via the shorthand mechanism to the usual `egent--` prefix.
+- Public symbols are always written in full and have the `egent-` prefix.
+- Instead of `(zerop (length s))`, use `string-empty-p`.
+- Prefer `pcase` over `cl-case`, `dolist` and variations over simple `cl-loop`.
+- Make sure to byte-compile code being benchmarked.
+
+We target Emacs 31, where several operations long reached for via
+`cl-lib` out of habit now have a plain, non-`cl-` core equivalent.
+Prefer the right-hand side below:
+
+- `cl-some` / `cl-every` → `any` / `all` (Emacs 31; same `(PRED LIST)` arg order).
+- `cl-incf` / `cl-decf` → `incf` / `decf` (Emacs 31).
+- `cl-oddp` / `cl-evenp` / `cl-plusp` / `cl-minusp` → `oddp` / `evenp` / `plusp` / `minusp` (Emacs 31).
+- `seq-take` / `seq-drop` → `take` / `drop` (Emacs 29 / 30), when the sequence is already a plain list -- skips seq.el's generic-sequence dispatch.
+- `(not (eq (gethash k table 'missing) 'missing))`-style sentinel checks → `hash-table-contains-p` (Emacs 31), when only presence matters, not the value.
+- `cl-member-if` → `member-if` (Emacs 31; `any` is literally an alias for it).
+- A `while` loop whose condition is "keep going while this binding is non-nil" → `while-let` (Emacs 29).
+- Stripping a fixed leading/trailing run of a predicate from a list → `take-while` / `drop-while` (Emacs 31).
+

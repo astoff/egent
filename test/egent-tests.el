@@ -1,0 +1,339 @@
+;;; egent-tests.el --- Tests for Egent  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Augusto Stoffel
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;;; Commentary:
+
+;; These tests run Egent against fake-acp-agent.py, a scripted ACP
+;; agent.  Run them with:
+;;
+;;   emacs --batch -L . -L test -l egent-tests -f ert-run-tests-batch-and-exit
+
+;;; Code:
+
+(require 'ert)
+(require 'egent)
+(require 'egent-acp)
+
+(defconst -agent-script
+  (expand-file-name "fake-acp-agent.py"
+                    (file-name-directory (or load-file-name buffer-file-name))))
+
+(defvar -session nil
+  "The session under test.")
+
+;; Set globally: parts of the rendering happen in futur continuations,
+;; which don't see `let' bindings.
+(setq egent-markdown-renderer t)
+
+(defun -wait (predicate &optional timeout)
+  "Wait until PREDICATE returns non-nil, or fail after TIMEOUT seconds."
+  (let ((end (+ (float-time) (or timeout 10))))
+    (while (and (not (funcall predicate)) (< (float-time) end))
+      (accept-process-output nil 0.02))
+    (should (funcall predicate))))
+
+(defun -idle-p ()
+  "Return non-nil if the session under test is not working."
+  (and (not (egent--session-turn -session))
+       (not (egent--session-queue -session))
+       (memq (egent--session-status -session) '(ready dead))))
+
+(defmacro -with-session (&rest body)
+  "Run BODY in the buffer of a new session with the fake agent."
+  (declare (indent 0) (debug t))
+  `(let* ((egent-agents `(("Fake" :backend acp
+                           :command ("python3" ,-agent-script))))
+          (buffer (egent--new-session "Fake" temporary-file-directory))
+          (-session (buffer-local-value 'egent--session buffer)))
+     (unwind-protect
+         (with-current-buffer buffer
+           (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+           ,@body)
+       (let ((kill-buffer-query-functions nil))
+         (kill-buffer buffer)))))
+
+(defun -send (text &optional no-wait)
+  "Type TEXT at the prompt and send it.
+Unless NO-WAIT, wait for the agent to finish."
+  (goto-char (point-max))
+  (insert text)
+  (comint-send-input)
+  (unless no-wait (-wait #'-idle-p)))
+
+(defun -visible-text ()
+  "Return the visible text of the current buffer."
+  (let ((pos (point-min))
+        (parts nil))
+    (while (< pos (point-max))
+      (let ((next (next-single-char-property-change pos 'invisible)))
+        (unless (invisible-p pos)
+          (push (buffer-substring-no-properties pos next) parts))
+        (setq pos next)))
+    (apply #'concat (nreverse parts))))
+
+(defun -block-of-type (type)
+  "Return the last block of TYPE in the current buffer."
+  (let ((pos (point-max))
+        (found nil))
+    (while (and (not found) (> pos (point-min)))
+      (setq pos (previous-single-property-change pos 'egent-block nil (point-min)))
+      (let ((block (get-text-property pos 'egent-block)))
+        (when (and block (eq (egent--block-type block) type))
+          (setq found block))))
+    found))
+
+(ert-deftest egent-start ()
+  (-with-session
+    (let ((text (-visible-text))
+          (header (egent--header-line)))
+      (should (string-match-p "Starting Fake in" text))
+      (should (string-match-p "Banner" text))
+      (should (string-match-p "Session started\\." text))
+      (should (string-match-p "mode: Ask" header))
+      (should (string-match-p "model: Fast" header))
+      ;; The prompt comes last.
+      (should (string-suffix-p egent-prompt (buffer-string))))))
+
+(ert-deftest egent-message-and-thought ()
+  (-with-session
+    (-send "hello")
+    (let ((text (-visible-text)))
+      (should (string-match-p "^> hello$" text))
+      (should (string-match-p "Thinking" text))
+      (should-not (string-match-p "Let me think\\." text))
+      (should (string-match-p "^Hello \\*world\\*$" text))
+      (should (string-match-p "cost: 0\\.50 USD" (egent--header-line))))
+    ;; Expand the thought.
+    (egent--toggle-block (-block-of-type 'thought))
+    (should (string-match-p "Let me think\\." (-visible-text)))
+    ;; Blocks are separated by blank lines and the prompt is last.
+    (should (string-match-p "Hello \\*world\\*\n\n> \\'" (buffer-string)))))
+
+(ert-deftest egent-permission-allow ()
+  (-with-session
+    (-send "tool" t)
+    (-wait (lambda () egent--permissions))
+    (should (equal (egent--mode-line-process) ":Permission"))
+    (let ((text (-visible-text)))
+      (should (string-match-p "Permission requested: Edit file.txt" text))
+      ;; The tool call of the request is expanded, showing the diff.
+      (should (string-match-p "^-one$" text))
+      (should (string-match-p "^\\+two$" text))
+      (should (string-match-p "\\[ \\] Edit" text)))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _) "Allow")))
+      (egent-answer))
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "→ Allow" text))
+      (should (string-match-p "Edit file.txt ✓" text))
+      (should (string-match-p "\\[x\\] Edit" text))
+      (should (string-match-p "Choice: yes" text)))))
+
+(ert-deftest egent-permission-button ()
+  (-with-session
+    (-send "tool" t)
+    (-wait (lambda () egent--permissions))
+    (goto-char (point-min))
+    (search-forward "[Reject]")
+    (push-button (1- (point)))
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "→ Reject" text))
+      (should (string-match-p "Edit file.txt ✗" text))
+      (should (string-match-p "Choice: no" text)))))
+
+(ert-deftest egent-permission-cancel ()
+  (-with-session
+    (-send "tool" t)
+    (-wait (lambda () egent--permissions))
+    (egent-cancel)
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "→ Cancelled" text))
+      (should (string-match-p "Choice: cancelled" text))
+      (should (string-match-p "^Cancelled\\.$" text)))))
+
+(ert-deftest egent-cancel ()
+  (-with-session
+    (-send "slow" t)
+    (-wait (lambda () (string-match-p "Working\\.\\.\\." (buffer-string))))
+    (should (equal (egent--mode-line-process) ":Working"))
+    (egent-cancel)
+    (-wait #'-idle-p)
+    (should (string-match-p "^Cancelled\\.$" (-visible-text)))
+    (should (equal (egent--mode-line-process) ""))))
+
+(ert-deftest egent-failure ()
+  (-with-session
+    (-send "fail")
+    (should (string-match-p "Prompt turn failed: Something broke" (-visible-text)))
+    ;; The session is still usable.
+    (-send "again")
+    (should (string-match-p "Echo: again" (-visible-text)))))
+
+(ert-deftest egent-queue ()
+  (-with-session
+    (-send "first" t)
+    (-send "second" t)
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "Echo: first\\(.\\|\n\\)*Echo: second" text)))))
+
+(ert-deftest egent-options ()
+  (-with-session
+    (egent-set-option "model" "smart")
+    (-wait (lambda () (string-match-p "model: Smart" (egent--header-line))))
+    (egent-set-mode "code")
+    (-wait (lambda () (string-match-p "mode: Code" (egent--header-line))))))
+
+(ert-deftest egent-initial-config ()
+  (let* ((egent-agents `(("Fake" :backend acp
+                          :command ("python3" ,-agent-script)
+                          :mode "code"
+                          :options (("model" . "smart")))))
+         (buffer (egent--new-session "Fake" temporary-file-directory))
+         (-session (buffer-local-value 'egent--session buffer)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+          (should (string-match-p "mode: Code" (egent--header-line)))
+          (should (string-match-p "model: Smart" (egent--header-line))))
+      (kill-buffer buffer))))
+
+(ert-deftest egent-read-file ()
+  (let* ((file (make-temp-file "egent-test" nil ".txt" "on disk\n"))
+         (visiting (find-file-noselect file)))
+    (unwind-protect
+        (progn
+          (with-current-buffer visiting
+            (erase-buffer)
+            (insert "in buffer\n"))
+          (-with-session
+            (-send (concat "read " file))
+            (should (string-match-p "Read: in buffer" (-visible-text)))
+            (-send "read /nonexistent/file")
+            (should (string-match-p "Read: error:" (-visible-text)))))
+      (with-current-buffer visiting (set-buffer-modified-p nil))
+      (kill-buffer visiting)
+      (delete-file file))))
+
+(ert-deftest egent-write-file ()
+  (let* ((file (make-temp-file "egent-test" nil ".txt" "old\n"))
+         (visiting (find-file-noselect file)))
+    (unwind-protect
+        (-with-session
+          (-send (concat "write " file))
+          (should (string-match-p "Write: ok" (-visible-text)))
+          (should (equal (with-current-buffer visiting (buffer-string))
+                         "written\n"))
+          ;; Unsaved changes are not overwritten.
+          (with-current-buffer visiting (insert "edit"))
+          (-send (concat "write " file))
+          (should (string-match-p "Write: error" (-visible-text))))
+      (with-current-buffer visiting (set-buffer-modified-p nil))
+      (kill-buffer visiting)
+      (delete-file file))))
+
+(ert-deftest egent-revert-touched-files ()
+  (let* ((file (make-temp-file "egent-test" nil ".txt" "old\n"))
+         (visiting (find-file-noselect file)))
+    (unwind-protect
+        (-with-session
+          ;; Make sure the modification time changes.
+          (set-file-times file (time-subtract nil 10))
+          (with-current-buffer visiting (revert-buffer t t t))
+          (-send (concat "touch " file))
+          (should (equal (with-current-buffer visiting (buffer-string))
+                         "touched\n")))
+      (kill-buffer visiting)
+      (delete-file file))))
+
+(ert-deftest egent-agent-exit ()
+  (-with-session
+    (-send "die")
+    (should (eq (egent--session-status -session) 'dead))
+    (should (string-match-p "Agent terminated" (-visible-text)))
+    (should (equal (egent--mode-line-process) ":Terminated"))
+    (should-error (-send "hello") :type 'user-error)))
+
+(ert-deftest egent-send-region ()
+  (-with-session
+    (with-temp-buffer
+      (setq default-directory temporary-file-directory)
+      (insert "from elsewhere")
+      (egent-send-region (point-min) (point-max)))
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "^> from elsewhere$" text))
+      (should (string-match-p "Echo: from elsewhere" text)))))
+
+(ert-deftest egent-missing-command ()
+  (let* ((egent-agents '(("Nope" :backend acp
+                          :command ("egent-no-such-agent"))))
+         (buffer (egent--new-session "Nope" temporary-file-directory))
+         (-session (buffer-local-value 'egent--session buffer)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (-wait (lambda () (eq (egent--session-status -session) 'dead)))
+          (should (string-match-p "Starting the session failed" (-visible-text))))
+      (kill-buffer buffer))))
+
+(ert-deftest egent-complete-command ()
+  (-with-session
+    (egent--update-info -session :commands '(("compact" . "Compact the context")
+                                             ("clear" . "Start over")))
+    (goto-char (point-max))
+    (insert "/comp")
+    (completion-at-point)
+    (should (string-suffix-p "> /compact" (buffer-string)))
+    ;; Not a command if the input doesn't start with a slash.
+    (should-not (progn (insert " /cl") (egent--complete-command)))))
+
+(ert-deftest egent-list-sessions ()
+  (-with-session
+    (let ((session-buffer (current-buffer)))
+      (egent-list-sessions)
+      (unwind-protect
+          (with-current-buffer "*Egent Sessions*"
+            (-wait (lambda () (zerop egent--pending)))
+            (goto-char (point-min))
+            ;; The open session comes first.
+            (should (search-forward "Fake" nil t))
+            (should (string-match-p "idle .*Ask .*Fast"
+                                    (buffer-substring (pos-bol) (pos-eol))))
+            (should (eq (tabulated-list-get-id) session-buffer))
+            ;; Then the stored one.
+            (forward-line 1)
+            (should (string-match-p "stored +Old session"
+                                    (buffer-substring (pos-bol) (pos-eol))))
+            ;; Resume it.
+            (egent-session-list-visit)
+            (let ((-session egent--session))
+              (unwind-protect
+                  (progn
+                    (should-not (eq (current-buffer) session-buffer))
+                    (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+                    (let ((text (-visible-text)))
+                      (should (string-match-p "Resuming Fake" text))
+                      (should (string-match-p "^> old prompt$" text))
+                      (should (string-match-p "^old answer$" text))
+                      (should (string-match-p "Session resumed\\." text)))
+                    (should (equal (egent--session-id -session) "stored-1"))
+                    (-send "hello")
+                    (should (string-match-p "Hello \\*world\\*" (-visible-text))))
+                (kill-buffer))))
+        (kill-buffer "*Egent Sessions*")))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("-" . "egent-tests--"))
+;; End:
+
+(provide 'egent-tests)
+;;; egent-tests.el ends here
