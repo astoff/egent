@@ -173,7 +173,7 @@ OLD is nil for a new file."
                       (?- (if (looking-at-p "--- ") 'diff-header 'diff-removed))
                       (?@ 'diff-hunk-header))))
           (when face
-            (put-text-property (point) (line-end-position) 'font-lock-face face)))
+            (put-text-property (point) (line-end-position) 'face face)))
         (forward-line 1))
       (string-trim-right (buffer-string)))))
 

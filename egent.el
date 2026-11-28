@@ -138,7 +138,7 @@ else show the text as is."
 (define-icon egent-open nil
   '((image "outline-open.svg" "outline-open.pbm" :height (0.8 . em))
     (symbol "▼")
-    (text "-"))
+    (text "[-]"))
   "Icon of an expanded block in session buffers."
   :version "0.1"
   :help-echo "Hide details")
@@ -146,10 +146,28 @@ else show the text as is."
 (define-icon egent-closed nil
   '((image "outline-close.svg" "outline-close.pbm" :height (0.8 . em))
     (symbol "▶")
-    (text "+"))
+    (text "[+]"))
   "Icon of a collapsed block in session buffers."
   :version "0.1"
   :help-echo "Show details")
+
+(define-icon egent-status-completed nil
+  '((symbol "✓" :face egent-status-completed)
+    (text "[done]" :face egent-status-completed))
+  "Icon of a completed tool call in session buffers."
+  :version "0.1")
+
+(define-icon egent-status-failed nil
+  '((symbol "✗" :face egent-status-failed)
+    (text "[failed]" :face egent-status-failed))
+  "Icon of a failed tool call in session buffers."
+  :version "0.1")
+
+(define-icon egent-status-running nil
+  '((symbol "⏳" :face egent-activity)
+    (text "[pending]" :face egent-activity))
+  "Icon of a pending or running tool call in session buffers."
+  :version "0.1")
 
 (define-error 'egent-error "Egent error")
 
@@ -330,6 +348,19 @@ Return a futur that completes when the option is set.")
   "TAB" #'egent-toggle-block
   "RET" #'egent-toggle-block)
 
+(defun -freeze-faces (start end)
+  "Turn the `face' properties between START and END into `font-lock-face'.
+Font lock removes `face' when it refontifies the session buffer, but
+leaves `font-lock-face' alone.  This lets blocks be rendered with plain
+`face' properties."
+  (let ((from start))
+    (while (< from end)
+      (let ((to (next-single-property-change from 'face nil end)))
+        (when-let* ((face (get-text-property from 'face)))
+          (put-text-property from to 'font-lock-face face))
+        (setq from to)))
+    (remove-text-properties start end '(face nil))))
+
 (defun -header (block label &optional face)
   "Return the first line of a collapsible BLOCK, showing LABEL.
 LABEL gets FACE, or `egent-activity' by default."
@@ -338,10 +369,10 @@ LABEL gets FACE, or `egent-activity' by default."
                                            'egent-closed
                                          'egent-open))
                           #'-toggle-block block)
-               'face nil 'font-lock-face 'egent-activity)
+               'face 'egent-activity)
    " "
    (propertize label
-               'font-lock-face (or face 'egent-activity)
+               'face (or face 'egent-activity)
                'keymap -header-map)))
 
 (defun -body-properties (block)
@@ -356,17 +387,20 @@ If FACE is non-nil, apply it to TEXT."
       ""
     (let ((string (concat "\n" text)))
       (when face
-        (setq string (propertize string 'font-lock-face face)))
+        (setq string (propertize string 'face face)))
       (add-text-properties 0 (length string) (-body-properties block) string)
       string)))
 
 (defun -status-string (status)
-  "Return a short indicator for the tool call STATUS."
-  (pcase status
-    ("completed" (propertize " ✓" 'font-lock-face 'egent-status-completed))
-    ("failed" (propertize " ✗" 'font-lock-face 'egent-status-failed))
-    ((or "pending" "in_progress") (propertize " …" 'font-lock-face 'egent-activity))
-    (_ "")))
+  "Return a short indicator for the tool call STATUS.
+The trailing space gives the ellipsis of a collapsed block, which takes
+the face of the preceding character, the face `egent-activity'."
+  (if-let* ((icon (pcase status
+                    ("completed" 'egent-status-completed)
+                    ("failed" 'egent-status-failed)
+                    ((or "pending" "in_progress") 'egent-status-running))))
+      (concat " " (icon-string icon) (propertize " " 'face 'egent-activity))
+    ""))
 
 (defun -render (block)
   "Return the string displaying BLOCK."
@@ -384,9 +418,9 @@ If FACE is non-nil, apply it to TEXT."
        (concat (-header block "Thinking")
                (-body block (plist-get data :text) 'egent-thought)))
       ('user
-       (concat (propertize egent-prompt 'font-lock-face 'comint-highlight-prompt)
+       (concat (propertize egent-prompt 'face 'comint-highlight-prompt)
                (propertize (string-trim-right (plist-get data :text))
-                           'font-lock-face 'comint-highlight-input)))
+                           'face 'comint-highlight-input)))
       ('tool
        (let ((title (plist-get data :title)))
          (concat (-header block
@@ -412,27 +446,25 @@ If FACE is non-nil, apply it to TEXT."
       ('permission
        (concat
         (propertize (concat "Permission requested: " (plist-get data :title))
-                    'font-lock-face 'egent-permission)
+                    'face 'egent-permission)
         "\n"
         (if-let* ((choice (plist-get data :choice)))
-            (propertize (concat "    → " choice) 'font-lock-face 'egent-activity)
+            (propertize (concat "    → " choice) 'face 'egent-activity)
           (concat
            "    "
            (mapconcat (lambda (option)
-                        (propertize
-                         (buttonize (concat "[" (plist-get option :name) "]")
-                                    #'-permission-button
-                                    (cons block (plist-get option :id))
-                                    (format "Answer “%s”" (plist-get option :name)))
-                         'face nil 'font-lock-face 'button))
+                        (buttonize (concat "[" (plist-get option :name) "]")
+                                   #'-permission-button
+                                   (cons block (plist-get option :id))
+                                   (format "Answer “%s”" (plist-get option :name))))
                       (plist-get data :options)
                       " ")
            (propertize (substitute-command-keys
                         "  (or \\<egent-mode-map>\\[egent-answer])")
-                       'font-lock-face 'egent-activity)))))
+                       'face 'egent-activity)))))
       ('notice
        (propertize (plist-get data :text)
-                   'font-lock-face (or (plist-get data :face) 'egent-notice))))))
+                   'face (or (plist-get data :face) 'egent-notice))))))
 
 (defun -propertize-block (block string)
   "Add the text properties common to all of BLOCK to STRING and return it."
@@ -460,6 +492,7 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
       (goto-char -output)
       (let ((start (point)))
         (insert (-propertize-block block (-render block)))
+        (-freeze-faces start (point))
         (setf (-block-start block) (copy-marker start)
               (-block-end block) (point-marker))
         (insert (propertize "\n\n" 'field 'output))))
@@ -476,6 +509,7 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
       (goto-char start)
       (delete-region start end)
       (insert string)
+      (-freeze-faces start (point))
       (set-marker end (point)))))
 
 (defun -append-to-block (block string)
@@ -485,6 +519,7 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
     (save-excursion
       (goto-char end)
       (insert (-propertize-block block string))
+      (-freeze-faces end (point))
       (set-marker end (point)))))
 
 (defun -set-block-hidden (block hidden)
@@ -565,13 +600,7 @@ TEXT unchanged if there is no renderer or it fails."
               ;; something in the session buffer.
               (-map-property-runs 'invisible
                                   (lambda (from to _)
-                                    (put-text-property from to 'invisible t)))
-              ;; Font-lock strips `face' when refontifying the session
-              ;; buffer, but leaves `font-lock-face' alone.
-              (-map-property-runs 'face
-                                  (lambda (from to face)
-                                    (put-text-property from to 'font-lock-face face)))
-              (remove-text-properties (point-min) (point-max) '(face nil)))
+                                    (put-text-property from to 'invisible t))))
             (string-trim (buffer-string)))
         (error text)))))
 
@@ -614,7 +643,7 @@ session).  Consecutive chunks of the same type are joined."
              (let ((string (propertize (if (string-empty-p old)
                                            (concat "\n" text)
                                          text)
-                                       'font-lock-face 'egent-thought)))
+                                       'face 'egent-thought)))
                (add-text-properties 0 (length string)
                                     (-body-properties block) string)
                string)
