@@ -47,9 +47,9 @@
 (defmacro -with-session (&rest body)
   "Run BODY in the buffer of a new session with the fake agent."
   (declare (indent 0) (debug t))
-  `(let* ((egent-agents `(("Fake" :backend acp
-                           :command ("python3" ,-agent-script))))
-          (buffer (egent--new-session "Fake" temporary-file-directory))
+  `(let* ((egent-providers `((fake :type acp
+                              :command ("python3" ,-agent-script))))
+          (buffer (egent--new-session 'fake temporary-file-directory))
           (-session (buffer-local-value 'egent--session buffer)))
      (unwind-protect
          (with-current-buffer buffer
@@ -92,7 +92,7 @@ Unless NO-WAIT, wait for the agent to finish."
   (-with-session
     (let ((text (-visible-text))
           (header (egent--header-line)))
-      (should (string-match-p "Starting Fake in" text))
+      (should (string-match-p "Starting fake in" text))
       (should (string-match-p "Banner" text))
       (should (string-match-p "Session started\\." text))
       (should (string-match-p "mode: Ask" header))
@@ -194,11 +194,11 @@ Unless NO-WAIT, wait for the agent to finish."
     (-wait (lambda () (string-match-p "mode: Code" (egent--header-line))))))
 
 (ert-deftest egent-initial-config ()
-  (let* ((egent-agents `(("Fake" :backend acp
-                          :command ("python3" ,-agent-script)
-                          :mode "code"
-                          :options (("model" . "smart")))))
-         (buffer (egent--new-session "Fake" temporary-file-directory))
+  (let* ((egent-providers `((fake :type acp
+                             :command ("python3" ,-agent-script)
+                             :mode "code"
+                             :options (("model" . "smart")))))
+         (buffer (egent--new-session 'fake temporary-file-directory))
          (-session (buffer-local-value 'egent--session buffer)))
     (unwind-protect
         (with-current-buffer buffer
@@ -275,15 +275,45 @@ Unless NO-WAIT, wait for the agent to finish."
       (should (string-match-p "Echo: from elsewhere" text)))))
 
 (ert-deftest egent-missing-command ()
-  (let* ((egent-agents '(("Nope" :backend acp
-                          :command ("egent-no-such-agent"))))
-         (buffer (egent--new-session "Nope" temporary-file-directory))
+  (let* ((egent-providers '((nope :type acp
+                             :command ("egent-no-such-agent"))))
+         (buffer (egent--new-session 'nope temporary-file-directory))
          (-session (buffer-local-value 'egent--session buffer)))
     (unwind-protect
         (with-current-buffer buffer
           (-wait (lambda () (eq (egent--session-status -session) 'dead)))
           (should (string-match-p "Starting the session failed" (-visible-text))))
       (kill-buffer buffer))))
+
+(ert-deftest egent-current-provider ()
+  (let ((egent-providers '((a :type acp) (b :type acp))))
+    (with-temp-buffer
+      (should (equal (egent--providers) egent-providers))
+      (should (eq (egent--provider) 'a))
+      (setq egent-current-provider 'b)
+      (should (equal (egent--providers) '((b :type acp))))
+      (should (eq (egent--provider) 'b))
+      (setq egent-current-provider '(nope b a))
+      (should (equal (egent--providers) '((b :type acp) (a :type acp))))
+      (setq egent-current-provider 'nope)
+      (should (equal (egent--providers) egent-providers))))
+  (should (safe-local-variable-p 'egent-current-provider '(a b)))
+  (should-not (safe-local-variable-p 'egent-current-provider '(a "b"))))
+
+(ert-deftest egent-propagate-current-provider ()
+  (let ((egent-providers `((fake :type acp
+                            :command ("python3" ,-agent-script))
+                           (other :type acp))))
+    (with-temp-buffer
+      (setq egent-current-provider '(fake other))
+      (let ((buffer (egent--new-session 'fake temporary-file-directory)))
+        (unwind-protect
+            (with-current-buffer buffer
+              (should (local-variable-p 'egent-current-provider))
+              (should (equal egent-current-provider '(fake other)))
+              (let ((-session egent--session))
+                (-wait (lambda () (eq (egent--session-status -session) 'ready)))))
+          (kill-buffer buffer))))))
 
 (ert-deftest egent-complete-command ()
   (-with-session
@@ -297,6 +327,17 @@ Unless NO-WAIT, wait for the agent to finish."
     (should-not (progn (insert " /cl") (egent--complete-command)))))
 
 (ert-deftest egent-list-sessions ()
+  ;; The list is printed in futur continuations, which don't see `let'
+  ;; bindings, so set the global value too.
+  (let ((saved egent-providers))
+    (setq egent-providers `((fake :type acp
+                             :command ("python3" ,-agent-script))))
+    (unwind-protect
+        (-test-list-sessions)
+      (setq egent-providers saved))))
+
+(defun -test-list-sessions ()
+  "Body of the `egent-list-sessions' test."
   (-with-session
     (let ((session-buffer (current-buffer)))
       (egent-list-sessions)
@@ -305,7 +346,7 @@ Unless NO-WAIT, wait for the agent to finish."
             (-wait (lambda () (zerop egent--pending)))
             (goto-char (point-min))
             ;; The open session comes first.
-            (should (search-forward "Fake" nil t))
+            (should (search-forward "fake" nil t))
             (should (string-match-p "idle .*Ask .*Fast"
                                     (buffer-substring (pos-bol) (pos-eol))))
             (should (eq (tabulated-list-get-id) session-buffer))
@@ -321,7 +362,7 @@ Unless NO-WAIT, wait for the agent to finish."
                     (should-not (eq (current-buffer) session-buffer))
                     (-wait (lambda () (eq (egent--session-status -session) 'ready)))
                     (let ((text (-visible-text)))
-                      (should (string-match-p "Resuming Fake" text))
+                      (should (string-match-p "Resuming fake" text))
                       (should (string-match-p "^> old prompt$" text))
                       (should (string-match-p "^old answer$" text))
                       (should (string-match-p "Session resumed\\." text)))

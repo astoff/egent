@@ -64,31 +64,45 @@
   :group 'tools
   :prefix "egent-")
 
-(defcustom egent-agents
-  '(("Claude" :backend acp :command ("claude-agent-acp"))
-    ("Pi" :backend acp :command ("pi-acp"))
-    ("Codex" :backend acp :command ("codex-acp"))
-    ("Gemini" :backend acp :command ("gemini" "--experimental-acp"))
-    ("OpenCode" :backend acp :command ("opencode" "acp"))
-    ("T3" :backend t3))
-  "Agents known to `egent'.
-Each element has the form (NAME . PLIST).  NAME is shown to the user.
+(defcustom egent-providers nil
+  "Providers of coding agents known to `egent'.
+Each element has the form (NAME . PLIST), where NAME is a symbol.
 PLIST can contain the following keys:
 
-  :backend      The backend symbol, `acp' or `t3'.
+  :type         The backend symbol, `acp' or `t3'.
   :command      For ACP agents, the command line as a list of strings.
   :environment  A list of \"VAR=VALUE\" strings for the agent process.
   :mode         The id of a mode to switch to when the session starts.
   :options      An alist of (ID . VALUE) config options to set when the
                 session starts, for example ((\"model\" . \"haiku\")).
 
-Backends can recognize further keys; see for example `egent-t3'."
-  :type '(alist :key-type (string :tag "Name")
-                :value-type (plist :tag "Properties")))
+Backends can recognize further keys; see for example `egent-t3'.
+The customization interface offers ready-made PLISTs for some agents."
+  :type '(alist :key-type (symbol :tag "Name")
+                :value-type
+                (choice (const :tag "Claude" (:type acp :command ("claude-agent-acp")))
+                        (const :tag "Pi" (:type acp :command ("pi-acp")))
+                        (const :tag "Codex" (:type acp :command ("codex-acp")))
+                        (const :tag "Gemini"
+                               (:type acp :command ("gemini" "--experimental-acp")))
+                        (const :tag "OpenCode" (:type acp :command ("opencode" "acp")))
+                        (const :tag "T3" (:type t3))
+                        (plist :tag "Custom provider"))))
 
-(defcustom egent-default-agent nil
-  "Name of the agent `egent' offers first, or nil for the first available."
-  :type '(choice (const :tag "First available" nil) string))
+(defcustom egent-current-provider nil
+  "Name of the provider to use, or a list of names, or nil for all.
+The names are keys of `egent-providers'.  Commands that work with one
+provider, such as `egent', use the first one; commands that work with
+several, such as `egent-list-sessions', use all of them.  This can be
+set as a file or directory local variable.  Buffers created by Egent
+inherit the value of the buffer they are created from."
+  :type '(choice (const :tag "All providers" nil)
+                 (symbol :tag "Provider")
+                 (repeat :tag "Providers" symbol))
+  :local t
+  :safe (lambda (value)
+          (or (symbolp value)
+              (and (proper-list-p value) (all #'symbolp value)))))
 
 (defcustom egent-prompt "> "
   "Prompt of `egent-mode' buffers."
@@ -200,8 +214,8 @@ The message is formed by calling `format' with FORMAT-STRING and ARGS."
                (:copier nil)
                (:conc-name -session-))
   "Base structure of sessions, to be included by backends."
-  (agent nil :documentation "Name of the agent, a key of `egent-agents'.")
-  (config nil :documentation "The agent's plist from `egent-agents'.")
+  (provider nil :documentation "Name of the provider, a key of `egent-providers'.")
+  (config nil :documentation "The provider's plist from `egent-providers'.")
   (id nil :documentation "\
 The backend's id of the session, such as an ACP session id.  If it is
 non-nil when the session starts, the stored session with that id is
@@ -273,14 +287,14 @@ If the id of SESSION is non-nil, resume the stored session with that
 id, showing its history.  Return a futur that completes when the
 session is ready for prompts.")
 
-(cl-defgeneric -list-sessions (backend agent directory)
-  "List the stored sessions of AGENT, whose backend is BACKEND.
-AGENT is a name in `egent-agents'.  If DIRECTORY is non-nil, list
+(cl-defgeneric -list-sessions (backend provider directory)
+  "List the stored sessions of PROVIDER, whose backend is BACKEND.
+PROVIDER is a key of `egent-providers'.  If DIRECTORY is non-nil, list
 only the sessions in that directory or, if the backend has a notion of
 projects, the project containing it.  Return a futur of a list of
 plists with keys :id, :title, :directory and :updated (an ISO 8601
 time string), where only :id is mandatory."
-  (ignore backend agent directory)
+  (ignore backend provider directory)
   (futur-done nil))
 
 (cl-defgeneric -prompt (session text)
@@ -756,7 +770,7 @@ was cancelled."
          (force-mode-line-update)
          (unless (get-buffer-window (current-buffer) 'visible)
            (message "%s requests permission: %s (in buffer %s)"
-                    (-session-agent session) title (buffer-name)))))
+                    (-session-provider session) title (buffer-name)))))
      nil)))
 
 (defun -resolve-permission (block option-id)
@@ -1036,7 +1050,7 @@ This is a member of `completion-at-point-functions'."
       (string-join
        (delq nil
              (list
-              (propertize (-session-agent session) 'face 'bold)
+              (propertize (symbol-name (-session-provider session)) 'face 'bold)
               (-session-title session)
               (when mode
                 (concat "mode: " (or (cadr (assoc mode (-session-modes session)))
@@ -1101,21 +1115,33 @@ Prompts sent while the agent is working are queued.
 
 ;;; Commands
 
-(defun -agent-available-p (agent)
-  "Return non-nil if the program of AGENT, an element of `egent-agents', exists."
-  (let ((command (plist-get (cdr agent) :command)))
+(defun -provider-available-p (provider)
+  "Return non-nil if the program of PROVIDER exists.
+PROVIDER is an element of `egent-providers'."
+  (let ((command (plist-get (cdr provider) :command)))
     (or (not command) (executable-find (car command)))))
 
-(defun -read-agent ()
-  "Ask for the name of an agent."
-  (let* ((available (or (seq-filter #'-agent-available-p egent-agents)
-                        (user-error "No agent found; see `egent-agents'")))
-         (default (or (and egent-default-agent
-                           (assoc egent-default-agent available)
-                           egent-default-agent)
-                      (caar available))))
-    (completing-read (format-prompt "Agent" default) available nil t nil
-                     nil default)))
+(defun -providers ()
+  "Return the providers of the current context.
+These are the elements of `egent-providers' named by
+`egent-current-provider', or all of them if it names none."
+  (or (delq nil (mapcar (lambda (name) (assq name egent-providers))
+                        (ensure-list egent-current-provider)))
+      egent-providers
+      (user-error "No providers; see `egent-providers'")))
+
+(defun -provider (&optional select)
+  "Return the name of the provider of the current context.
+This is the first of `egent--providers'.  If SELECT is non-nil, ask for
+one of all `egent-providers' instead."
+  (if (not select)
+      (car (car (-providers)))
+    (let ((default (symbol-name (car (car (-providers))))))
+      (intern (completing-read (format-prompt "Provider" default)
+                               (mapcar (lambda (provider)
+                                         (symbol-name (car provider)))
+                                       egent-providers)
+                               nil t nil nil default)))))
 
 (defun -project-directory ()
   "Return the current project's root, or `default-directory'."
@@ -1123,57 +1149,61 @@ Prompts sent while the agent is working are queued.
       (project-root project)
     default-directory))
 
-(defun -session-buffers (&optional agent directory)
+(defun -session-buffers (&optional providers directory)
   "Return the live session buffers, most recently used first.
-If AGENT or DIRECTORY are non-nil, return only those of that agent or
-whose directory contains DIRECTORY."
+If PROVIDERS, a list of provider names, or DIRECTORY are non-nil, return
+only those of these providers or whose directory contains DIRECTORY."
   (seq-filter
    (lambda (buffer)
      (when-let* ((session (buffer-local-value '-session buffer)))
        (and (-live-p session)
-            (or (not agent) (equal agent (-session-agent session)))
+            (or (not providers) (memq (-session-provider session) providers))
             (or (not directory)
                 (file-in-directory-p directory (-session-directory session))))))
    (buffer-list)))
 
 ;;;###autoload
-(defun egent (agent directory &optional new)
-  "Show a session with AGENT working in DIRECTORY, starting one if needed.
-Interactively, ask for an agent and use the current project's root as
-DIRECTORY.  With a prefix argument, or if NEW is non-nil, always start
-a new session; interactively, also ask for the directory."
+(defun egent (provider directory &optional new)
+  "Show a session with PROVIDER working in DIRECTORY, starting one if needed.
+Interactively, use the provider given by `egent-current-provider' and
+the current project's root as DIRECTORY.  With a prefix argument, ask
+for the provider.  With two prefix arguments, or if NEW is non-nil,
+always start a new session; interactively, also ask for the directory."
   (interactive
-   (list (-read-agent)
-         (if current-prefix-arg
-             (read-directory-name "Directory: " (-project-directory) nil t)
-           (-project-directory))
-         current-prefix-arg))
+   (let ((new (>= (prefix-numeric-value current-prefix-arg) 16)))
+     (list (-provider current-prefix-arg)
+           (if new
+               (read-directory-name "Directory: " (-project-directory) nil t)
+             (-project-directory))
+           new)))
   (let* ((directory (file-name-as-directory (expand-file-name directory)))
          (existing (and (not new)
                         (seq-find (lambda (buffer)
                                     (equal (-session-directory
                                             (buffer-local-value '-session buffer))
                                            directory))
-                                  (-session-buffers agent directory)))))
-    (pop-to-buffer (or existing (-new-session agent directory)))))
+                                  (-session-buffers (list provider) directory)))))
+    (pop-to-buffer (or existing (-new-session provider directory)))))
 
-(defun -new-session (agent directory &optional id title)
-  "Start a session with AGENT in DIRECTORY and return its buffer.
+(defun -new-session (provider directory &optional id title)
+  "Start a session with PROVIDER in DIRECTORY and return its buffer.
 If ID is non-nil, resume the stored session with that id; TITLE is its
-title, if known."
-  (let* ((config (or (cdr (assoc agent egent-agents))
-                     (error "Unknown agent: %s" agent)))
-         (backend (or (plist-get config :backend)
-                      (error "Agent %s has no :backend" agent)))
+title, if known.  The new buffer inherits `egent-current-provider'."
+  (let* ((config (or (cdr (assq provider egent-providers))
+                     (error "Unknown provider: %s" provider)))
+         (backend (or (plist-get config :type)
+                      (error "Provider %s has no :type" provider)))
+         (current egent-current-provider)
          (buffer (generate-new-buffer
-                  (format "*%s: %s*" agent
+                  (format "*%s: %s*" provider
                           (file-name-nondirectory
                            (directory-file-name directory))))))
     (with-current-buffer buffer
       (setq default-directory directory)
       (egent-mode)
+      (setq egent-current-provider current)
       (setq -session (-make-session backend
-                                    :agent agent
+                                    :provider provider
                                     :config config
                                     :buffer buffer
                                     :directory directory))
@@ -1181,14 +1211,15 @@ title, if known."
             (-session-title -session) title)
       (-notice -session (format "%s %s in %s…"
                                 (if id "Resuming" "Starting")
-                                agent (abbreviate-file-name directory)))
+                                provider (abbreviate-file-name directory)))
       (-start-session -session))
     buffer))
 
 (defun -current-session ()
   "Return the session of the current buffer, or signal an error."
   (or -session
-      (when-let* ((buffer (car (-session-buffers nil default-directory))))
+      (when-let* ((buffer (car (-session-buffers (mapcar #'car (-providers))
+                                                 default-directory))))
         (buffer-local-value '-session buffer))
       (user-error "No session here")))
 
@@ -1305,17 +1336,17 @@ in `egent-pop-to-session'."
 ;;; Session list
 
 ;; The session list shows the open sessions and the sessions stored by
-;; the agents, which can be resumed from there.
+;; the providers, which can be resumed from there.
 
 (defvar-local -list-directory nil
   "Directory whose stored sessions the session list shows, or nil for all.")
 
 (defvar-local -stored nil
-  "Alist (AGENT . SESSIONS) of the stored sessions in the session list.
+  "Alist (PROVIDER . SESSIONS) of the stored sessions in the session list.
 SESSIONS is a list of plists, as returned by `egent--list-sessions'.")
 
 (defvar-local -pending 0
-  "Number of agents whose stored sessions are being listed.")
+  "Number of providers whose stored sessions are being listed.")
 
 (defun -session-state (session)
   "Return a short description of the state of SESSION."
@@ -1343,7 +1374,7 @@ SESSIONS is a list of plists, as returned by `egent--list-sessions'.")
          (mode (-session-mode session)))
     (list buffer
           (vector
-           (-session-agent session)
+           (symbol-name (-session-provider session))
            (propertize state 'face
                        (pcase state
                          ("permission" 'egent-permission)
@@ -1356,10 +1387,10 @@ SESSIONS is a list of plists, as returned by `egent--list-sessions'.")
            (if mode (or (cadr (assoc mode (-session-modes session))) mode) "")
            (if model (-option-value-name model) "")))))
 
-(defun -stored-session-entry (agent stored)
-  "Return the session list entry of STORED, a stored session of AGENT."
-  (list (cons agent stored)
-        (vector agent
+(defun -stored-session-entry (provider stored)
+  "Return the session list entry of STORED, a stored session of PROVIDER."
+  (list (cons provider stored)
+        (vector (symbol-name provider)
                 (propertize "stored" 'face 'shadow)
                 (truncate-string-to-width (or (plist-get stored :title) "") 40
                                           nil nil t)
@@ -1371,34 +1402,38 @@ SESSIONS is a list of plists, as returned by `egent--list-sessions'.")
 
 (defun -session-list-entries ()
   "Return the entries of the session list, for `tabulated-list-entries'."
-  (let* ((open (seq-filter (lambda (buffer) (buffer-local-value '-session buffer))
-                           (buffer-list)))
+  (let* ((providers (mapcar #'car (-providers)))
+         (open (seq-filter
+                (lambda (buffer)
+                  (when-let* ((session (buffer-local-value '-session buffer)))
+                    (memq (-session-provider session) providers)))
+                (buffer-list)))
          (ids (mapcar (lambda (buffer)
                         (let ((session (buffer-local-value '-session buffer)))
-                          (cons (-session-agent session) (-session-id session))))
+                          (cons (-session-provider session) (-session-id session))))
                       open)))
     (append
      (mapcar #'-open-session-entry open)
      (seq-sort-by
       (lambda (entry) (aref (cadr entry) 4))
       #'string>
-      (mapcan (pcase-lambda (`(,agent . ,sessions))
+      (mapcan (pcase-lambda (`(,provider . ,sessions))
                 (mapcan (lambda (stored)
-                          (unless (member (cons agent (plist-get stored :id)) ids)
-                            (list (-stored-session-entry agent stored))))
+                          (unless (member (cons provider (plist-get stored :id)) ids)
+                            (list (-stored-session-entry provider stored))))
                         sessions))
               -stored)))))
 
 (defun -list-stored-sessions ()
-  "Ask the available agents for their stored sessions, for the session list.
+  "Ask the current providers for their stored sessions, for the session list.
 Update the list as the answers come in."
   (let ((buffer (current-buffer))
         (directory -list-directory))
     (setq -stored nil
           -pending 0)
-    (dolist (agent (seq-filter #'-agent-available-p egent-agents))
-      (let* ((name (car agent))
-             (backend (plist-get (cdr agent) :backend))
+    (dolist (provider (seq-filter #'-provider-available-p (-providers)))
+      (let* ((name (car provider))
+             (backend (plist-get (cdr provider) :type))
              (default-directory (or directory default-directory)))
         (when (require (intern (format "egent-%s" backend)) nil t)
           (incf -pending)
@@ -1412,13 +1447,13 @@ Update the list as the answers come in."
              (-update-stored-sessions buffer name nil))))))
     (force-mode-line-update)))
 
-(defun -update-stored-sessions (buffer agent sessions)
-  "Show the stored SESSIONS of AGENT in the session list BUFFER."
+(defun -update-stored-sessions (buffer provider sessions)
+  "Show the stored SESSIONS of PROVIDER in the session list BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (decf -pending)
       (when sessions
-        (push (cons agent sessions) -stored))
+        (push (cons provider sessions) -stored))
       (tabulated-list-print t)
       (force-mode-line-update)))
   nil)
@@ -1432,13 +1467,12 @@ If the session at point is stored, resume it in a new buffer."
        (tabulated-list-print t)
        (user-error "The session buffer has been killed"))
      buffer)
-    (`(,agent . ,stored)
+    (`(,provider . ,stored)
      (or (seq-find (lambda (buffer)
-                     (let ((session (buffer-local-value '-session buffer)))
-                       (and (equal (-session-agent session) agent)
-                            (equal (-session-id session) (plist-get stored :id)))))
-                   (-session-buffers agent))
-         (-new-session agent
+                     (equal (-session-id (buffer-local-value '-session buffer))
+                            (plist-get stored :id)))
+                   (-session-buffers (list provider)))
+         (-new-session provider
                        (file-name-as-directory
                         (or (plist-get stored :directory)
                             -list-directory
@@ -1486,10 +1520,10 @@ If the session at point is stored, resume it in a new buffer."
 (define-derived-mode egent-session-list-mode tabulated-list-mode
   "Egent Sessions"
   "Major mode for listing Egent sessions.
-Open sessions come first, then the sessions stored by the agents.
+Open sessions come first, then the sessions stored by the providers.
 \\{egent-session-list-mode-map}"
   :interactive nil
-  (setq tabulated-list-format [("Agent" 10 t)
+  (setq tabulated-list-format [("Provider" 10 t)
                                ("State" 10 t)
                                ("Title" 40 t)
                                ("Directory" 30 t)
@@ -1511,16 +1545,19 @@ Open sessions come first, then the sessions stored by the agents.
 
 ;;;###autoload
 (defun egent-list-sessions (&optional all)
-  "List the open sessions and the sessions stored by the agents.
+  "List the open sessions and the sessions stored by the providers.
+Show the sessions of the providers given by `egent-current-provider'.
 Show the stored sessions of the current project, or of all directories
 if ALL is non-nil, interactively with a prefix argument.  In the list,
 \\<egent-session-list-mode-map>\\[egent-session-list-visit] shows a session, resuming it if it is stored."
   (interactive "P")
   (let ((directory (unless all (-project-directory)))
+        (current egent-current-provider)
         (buffer (get-buffer-create "*Egent Sessions*")))
     (with-current-buffer buffer
       (egent-session-list-mode)
-      (setq default-directory (or directory default-directory)
+      (setq egent-current-provider current
+            default-directory (or directory default-directory)
             -list-directory directory)
       (-list-stored-sessions)
       (tabulated-list-print))

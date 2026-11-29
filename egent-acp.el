@@ -24,7 +24,7 @@
 
 ;; A Egent backend for agents speaking the Agent Client Protocol
 ;; (https://agentclientprotocol.com), built on acp.el.  Agents are
-;; configured in `egent-agents' with `:backend acp' and the
+;; configured in `egent-providers' with `:type acp' and the
 ;; `:command' that starts them.
 
 ;;; Code:
@@ -350,7 +350,7 @@ Then show the tool call.  Return the tool call id."
          (command (or (plist-get config :command)
                       (signal 'egent-error
                               (list (format "Agent %s has no :command"
-                                            (-session-agent session))))))
+                                            (-session-provider session))))))
          (buffer (-session-buffer session))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command)
@@ -368,7 +368,7 @@ Then show the tool call.  Return the tool call id."
                      (-acp-handle-request session r))))
     (acp-subscribe-to-errors
      :client client :buffer buffer
-     :on-error (lambda (e) (-log "%s stderr: %s" (-session-agent session)
+     :on-error (lambda (e) (-log "%s stderr: %s" (-session-provider session)
                                  (string-trim-right (or (alist-get 'message e) "")))))
     client))
 
@@ -381,7 +381,7 @@ Then show the tool call.  Return the tool call id."
                       (-on-exit session event))))))
 
 (defun -acp-configure (session)
-  "Apply the initial :mode and :options of SESSION's agent configuration.
+  "Apply the initial :mode and :options of SESSION's provider configuration.
 Return a futur that completes when done."
   (let* ((config (-session-config session))
          (mode (plist-get config :mode))
@@ -437,8 +437,8 @@ futur of the response."
     (-with-session session (-finalize-last-block))
     result))
 
-(cl-defmethod -list-sessions ((_ (eql acp)) agent directory)
-  (let* ((config (cdr (assoc agent egent-agents)))
+(cl-defmethod -list-sessions ((_ (eql acp)) provider directory)
+  (let* ((config (cdr (assq provider egent-providers)))
          (command (plist-get config :command))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command)

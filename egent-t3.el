@@ -26,9 +26,9 @@
 ;; through the MCP endpoint of the server, `egent-t3-url'.  The first
 ;; connection asks to approve Emacs in a web browser.
 ;;
-;; Configure an agent in `egent-agents' with `:backend t3'.  The
+;; Configure a provider in `egent-providers' with `:type t3'.  The
 ;; following properties are recognized, besides `:mode' and
-;; `:options' (see `egent-agents'):
+;; `:options' (see `egent-providers'):
 ;;
 ;;   :provider  the provider instance id, such as "claudeAgent"
 ;;   :model     the model id, such as "claude-haiku-5-5"
@@ -586,8 +586,8 @@ MCP session, connect again and retry once, unless RETRIED."
                      (seq-empty-p (plist-get p :constraints))))
               (plist-get (-t3-capabilities session) :providers)))
 
-(defun -t3-provider (session)
-  "Return the selected provider of SESSION."
+(defun -t3-instance-spec (session)
+  "Return the description of the selected provider instance of SESSION."
   (seq-find (lambda (p) (equal (plist-get p :providerInstanceId)
                                (-t3-instance session)))
             (-t3-providers session)))
@@ -595,7 +595,7 @@ MCP session, connect again and retry once, unless RETRIED."
 (defun -t3-model-spec (session)
   "Return the description of the selected model of SESSION, if known."
   (seq-find (lambda (m) (equal (plist-get m :id) (-t3-model session)))
-            (plist-get (-t3-provider session) :models)))
+            (plist-get (-t3-instance-spec session) :models)))
 
 (defun -t3-option-name (id)
   "Return a readable name for the model option ID, such as \"fastMode\"."
@@ -628,7 +628,7 @@ MCP session, connect again and retry once, unless RETRIED."
                     (mapcar (lambda (m)
                               (cons (plist-get m :id)
                                     (or (plist-get m :label) (plist-get m :id))))
-                            (plist-get (-t3-provider session) :models))))
+                            (plist-get (-t3-instance-spec session) :models))))
      (mapcar (lambda (o)
                (let* ((id (plist-get o :id))
                       (cell (assoc id (-t3-model-options session))))
@@ -647,7 +647,7 @@ MCP session, connect again and retry once, unless RETRIED."
                              (lambda (m)
                                (member (car m)
                                        (or (-t3-list
-                                            (plist-get (-t3-provider session)
+                                            (plist-get (-t3-instance-spec session)
                                                        :runtimeModes))
                                            (mapcar #'car -t3-runtime-modes))))
                              -t3-runtime-modes))))))))
@@ -685,7 +685,7 @@ MCP session, connect again and retry once, unless RETRIED."
      (unless (equal value (-t3-instance session))
        (setf (-t3-instance session) value
              (-t3-model-options session) nil)
-       (-t3-select-model session (plist-get (seq-first (plist-get (-t3-provider session)
+       (-t3-select-model session (plist-get (seq-first (plist-get (-t3-instance-spec session)
                                                                   :models))
                                             :id))))
     ("model" (-t3-select-model session value))
@@ -970,7 +970,7 @@ register one, if `egent-t3-create-projects' allows."
             (plist-get created :projectId)
             (plist-get (plist-get created :project) :id)))))))
 
-(cl-defmethod -list-sessions ((_ (eql t3)) _agent directory)
+(cl-defmethod -list-sessions ((_ (eql t3)) _provider directory)
   (futur-let* ((projects <- (-t3-projects))
                (project (and directory (-t3-project-of directory projects))))
     (when (or project (not directory))
