@@ -331,6 +331,21 @@ Unless NO-WAIT, wait for the agent to finish."
                 (kill-buffer))))
         (kill-buffer "*Egent Sessions*")))))
 
+(ert-deftest egent-collapse-activity ()
+  (dolist (setting '(nil t butlast))
+    (with-temp-buffer
+      (egent-mode)
+      (let* ((egent-collapse-activity setting)
+             (session (egent--acp-session-create :buffer (current-buffer)))
+             (hidden (lambda (key) (egent--block-hidden
+                                    (gethash key egent--blocks)))))
+        (egent--update-message session "t1" 'thought "Hmm" t)
+        (egent--update-tool-call session "c1" :title "Read" :status "completed")
+        (should (eq (funcall hidden '(thought . "t1")) (and setting t)))
+        (should (eq (funcall hidden '(tool . "c1")) (eq setting t)))
+        (egent--update-message session "m1" 'message "Done" t)
+        (should (eq (funcall hidden '(tool . "c1")) (and setting t)))))))
+
 ;; Local Variables:
 ;; read-symbol-shorthands: (("-" . "egent-tests--"))
 ;; End:

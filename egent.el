@@ -94,15 +94,16 @@ Backends can recognize further keys; see for example `egent-t3'."
   "Prompt of `egent-mode' buffers."
   :type 'string)
 
-(defcustom egent-collapse-thoughts t
-  "Whether to hide the text of agent thoughts initially."
-  :type 'boolean)
-
-(defcustom egent-collapse-tool-calls t
-  "Whether to hide the details of tool calls initially.
+(defcustom egent-collapse-activity t
+  "When to hide the details of agent thoughts and tool calls.
+If nil, never hide them.  If t, hide them from the start.  If
+`butlast', show the details of the latest thought or tool call and hide
+them once the agent moves on to another thought, tool call or message.
 The details of a tool call that is the subject of a permission request
-are always shown."
-  :type 'boolean)
+are always shown.  Clicking the icon of a block toggles its details."
+  :type '(choice (const :tag "Never" nil)
+                 (const :tag "Always" t)
+                 (const :tag "All but the latest" butlast)))
 
 (defcustom egent-markdown-renderer nil
   "How to render the Markdown text of agent messages.
@@ -337,6 +338,11 @@ Return a futur that completes when the option is set.")
 (defvar-local -last-block nil
   "The block inserted most recently.")
 
+(defvar-local -latest-activity nil
+  "The latest thought or tool call block, if its details are shown.
+It is collapsed when the next one or a message comes, if
+`egent-collapse-activity' is `butlast'.")
+
 (defvar-local -permissions nil
   "Blocks of the permission requests waiting for an answer, oldest first.")
 
@@ -393,13 +399,15 @@ If FACE is non-nil, apply it to TEXT."
 
 (defun -status-string (status)
   "Return a short indicator for the tool call STATUS.
-The trailing space gives the ellipsis of a collapsed block, which takes
-the face of the preceding character, the face `egent-activity'."
+The trailing zero-width space gives the ellipsis of a collapsed block,
+which takes the face of the preceding character, the face
+`egent-activity'."
   (if-let* ((icon (pcase status
                     ("completed" 'egent-status-completed)
                     ("failed" 'egent-status-failed)
                     ((or "pending" "in_progress") 'egent-status-running))))
-      (concat " " (icon-string icon) (propertize " " 'face 'egent-activity))
+      (concat " " (icon-string icon)
+              (propertize "\N{ZERO WIDTH SPACE}" 'face 'egent-activity))
     ""))
 
 (defun -render (block)
@@ -485,6 +493,10 @@ the face of the preceding character, the face `egent-activity'."
   "Insert a new block of TYPE with DATA before the prompt and return it.
 ID, HIDDEN and STREAMING are the initial values of these slots."
   (-finalize-last-block)
+  (when (and -latest-activity (memq type '(thought tool message)))
+    (when (eq egent-collapse-activity 'butlast)
+      (-set-block-hidden -latest-activity t))
+    (setq -latest-activity nil))
   (let ((block (-block-make :type type :id id :data data
                             :hidden hidden :streaming streaming))
         (inhibit-read-only t))
@@ -497,6 +509,8 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
               (-block-end block) (point-marker))
         (insert (propertize "\n\n" 'field 'output))))
     (when id (puthash id block -blocks))
+    (when (and (memq type '(thought tool)) (not hidden))
+      (setq -latest-activity block))
     (setq -last-block block)))
 
 (defun -redisplay-block (block)
@@ -633,7 +647,7 @@ session).  Consecutive chunks of the same type are joined."
                    (-block-streaming block))
         (setq block (-insert-block type (list :text "") nil
                                    (and (eq type 'thought)
-                                        egent-collapse-thoughts)
+                                        (eq egent-collapse-activity t))
                                    t)))
       (let ((old (plist-get (-block-data block) :text)))
         (setf (plist-get (-block-data block) :text) (concat old text))
@@ -659,7 +673,8 @@ TEXT the text so far.  FINAL non-nil means the message is complete."
     (let ((block (gethash (cons type id) -blocks)))
       (if (not block)
           (-insert-block type (list :text text) (cons type id)
-                         (and (eq type 'thought) egent-collapse-thoughts)
+                         (and (eq type 'thought)
+                              (eq egent-collapse-activity t))
                          (not final))
         (let ((data (-block-data block)))
           (unless (and (equal text (plist-get data :text))
@@ -702,7 +717,7 @@ reverted."
             (setf (-block-data block) (-plist-merge (-block-data block) props))
             (-redisplay-block block))
         (setq block (-insert-block 'tool (-plist-merge nil props) (cons 'tool id)
-                                   egent-collapse-tool-calls)))
+                                   (eq egent-collapse-activity t))))
       (let ((data (-block-data block)))
         (when (and (equal (plist-get data :status) "completed")
                    (not (equal old-status "completed")))
