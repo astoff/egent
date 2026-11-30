@@ -202,7 +202,7 @@ If ID is an existing item id, update that item."
                      "claude-opus-5-5")))
     (let ((text (-visible-text)))
       ;; The prompt is shown once.
-      (should (= 1 (how-many "^> hello$" (point-min) (point-max))))
+      (should (= 1 (how-many "^t3> hello$" (point-min) (point-max))))
       (should (string-match-p "Thinking" text))
       (should (string-match-p "Read ✓" text))
       (should (string-match-p "^Hello \\*world\\*$" text))
@@ -278,7 +278,7 @@ If ID is an existing item id, update that item."
                                   'ready)))
             (let ((text (-visible-text)))
               ;; The history is shown, including the user's prompt.
-              (should (string-match-p "^> hello$" text))
+              (should (string-match-p "^t3> hello$" text))
               (should (string-match-p "^Hello \\*world\\*$" text))))
         (kill-buffer buffer)))))
 

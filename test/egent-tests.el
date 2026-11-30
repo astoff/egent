@@ -98,13 +98,13 @@ Unless NO-WAIT, wait for the agent to finish."
       (should (string-match-p "mode: Ask" header))
       (should (string-match-p "model: Fast" header))
       ;; The prompt comes last.
-      (should (string-suffix-p egent-prompt (buffer-string))))))
+      (should (string-suffix-p "\nfake> " (buffer-string))))))
 
 (ert-deftest egent-message-and-thought ()
   (-with-session
     (-send "hello")
     (let ((text (-visible-text)))
-      (should (string-match-p "^> hello$" text))
+      (should (string-match-p "^fake> hello$" text))
       (should (string-match-p "Thinking" text))
       (should-not (string-match-p "Let me think\\." text))
       (should (string-match-p "^Hello \\*world\\*$" text))
@@ -113,7 +113,7 @@ Unless NO-WAIT, wait for the agent to finish."
     (egent--toggle-block (-block-of-type 'thought))
     (should (string-match-p "Let me think\\." (-visible-text)))
     ;; Blocks are separated by blank lines and the prompt is last.
-    (should (string-match-p "Hello \\*world\\*\n\n> \\'" (buffer-string)))))
+    (should (string-match-p "Hello \\*world\\*\n\nfake> \\'" (buffer-string)))))
 
 (ert-deftest egent-permission-allow ()
   (-with-session
@@ -271,7 +271,7 @@ Unless NO-WAIT, wait for the agent to finish."
       (egent-send-region (point-min) (point-max)))
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
-      (should (string-match-p "^> from elsewhere$" text))
+      (should (string-match-p "^fake> from elsewhere$" text))
       (should (string-match-p "Echo: from elsewhere" text)))))
 
 (ert-deftest egent-missing-command ()
@@ -284,6 +284,42 @@ Unless NO-WAIT, wait for the agent to finish."
           (-wait (lambda () (eq (egent--session-status -session) 'dead)))
           (should (string-match-p "Starting the session failed" (-visible-text))))
       (kill-buffer buffer))))
+
+(ert-deftest egent-buffer-name ()
+  (let ((egent-buffer-name "*%p %d: %t*")
+        (egent-prompt-format (lambda (spec)
+                               (propertize (concat (alist-get ?t spec) "> ")
+                                           'face 'bold))))
+    (-with-session
+      (should (equal (buffer-name)
+                     (format "*fake %s: (untitled)*"
+                             (file-name-nondirectory
+                              (directory-file-name temporary-file-directory)))))
+      (should (string-suffix-p "\n(untitled)> " (buffer-string)))
+      (-send "hello")
+      (egent--update-info -session :title "Some title")
+      (should (string-suffix-p ": Some title*" (buffer-name)))
+      ;; The current prompt changes, with its face; old ones don't.
+      (should (string-suffix-p "\nSome title> " (buffer-string)))
+      (should (= 1 (how-many "^Some title> " (point-min) (point-max))))
+      (should (eq (get-text-property (- (point-max) 2) 'font-lock-face) 'bold))
+      (should (string-match-p "^(untitled)> hello$" (-visible-text)))
+      ;; Typing goes after the new prompt, and RET on an old prompt
+      ;; line takes its input.
+      (goto-char (point-max))
+      (insert "draft")
+      (should (string-suffix-p "Some title> draft" (buffer-string)))
+      (delete-region (- (point-max) 5) (point-max))
+      (goto-char (point-min))
+      (re-search-forward "^(untitled)> hello$")
+      (should (equal (egent--old-input) "hello"))
+      ;; A name made unique, such as NAME<3>, is kept when NAME doesn't
+      ;; change, even if NAME is free.
+      (let* ((egent-buffer-name "*%p*")
+             (name "*fake*<3>"))
+        (rename-buffer name)
+        (egent--update-info -session :title "Other title")
+        (should (equal (buffer-name) name))))))
 
 (ert-deftest egent-current-provider ()
   (let ((egent-providers '((a :type acp) (b :type acp))))
@@ -322,7 +358,7 @@ Unless NO-WAIT, wait for the agent to finish."
     (goto-char (point-max))
     (insert "/comp")
     (completion-at-point)
-    (should (string-suffix-p "> /compact" (buffer-string)))
+    (should (string-suffix-p "fake> /compact" (buffer-string)))
     ;; Not a command if the input doesn't start with a slash.
     (should-not (progn (insert " /cl") (egent--complete-command)))))
 
@@ -345,14 +381,16 @@ Unless NO-WAIT, wait for the agent to finish."
           (with-current-buffer "*Egent Sessions*"
             (-wait (lambda () (zerop egent--pending)))
             (goto-char (point-min))
-            ;; The open session comes first.
-            (should (search-forward "fake" nil t))
-            (should (string-match-p "idle .*Ask .*Fast"
+            ;; The open session comes first, being the most recent.
+            (should (string-match-p "^ idle +[0-9:]+ +fake "
                                     (buffer-substring (pos-bol) (pos-eol))))
-            (should (eq (tabulated-list-get-id) session-buffer))
+            (should (equal (tabulated-list-get-id)
+                           (cons 'fake (egent--session-id
+                                        (buffer-local-value 'egent--session
+                                                            session-buffer)))))
             ;; Then the stored one.
             (forward-line 1)
-            (should (string-match-p "stored +Old session"
+            (should (string-match-p "^ stored +2026-11-27 +fake +Old session"
                                     (buffer-substring (pos-bol) (pos-eol))))
             ;; Resume it.
             (egent-session-list-visit)
@@ -363,12 +401,25 @@ Unless NO-WAIT, wait for the agent to finish."
                     (-wait (lambda () (eq (egent--session-status -session) 'ready)))
                     (let ((text (-visible-text)))
                       (should (string-match-p "Resuming fake" text))
-                      (should (string-match-p "^> old prompt$" text))
+                      (should (string-match-p "^fake> old prompt$" text))
                       (should (string-match-p "^old answer$" text))
                       (should (string-match-p "Session resumed\\." text)))
                     (should (equal (egent--session-id -session) "stored-1"))
                     (-send "hello")
-                    (should (string-match-p "Hello \\*world\\*" (-visible-text))))
+                    (should (string-match-p "Hello \\*world\\*" (-visible-text)))
+                    ;; Make the first session the most recent one.
+                    (sleep-for 0.01)
+                    (with-current-buffer session-buffer
+                      (let ((-session egent--session))
+                        (-send "again")))
+                    ;; In the list, point follows the resumed session,
+                    ;; which is now open and second.
+                    (with-current-buffer "*Egent Sessions*"
+                      (egent--session-list-print)
+                      (should (equal (tabulated-list-get-id) '(fake . "stored-1")))
+                      (should (= (line-number-at-pos) 2))
+                      (should (string-match-p "^ idle "
+                                              (buffer-substring (pos-bol) (pos-eol))))))
                 (kill-buffer))))
         (kill-buffer "*Egent Sessions*")))))
 
