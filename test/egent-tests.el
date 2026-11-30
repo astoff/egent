@@ -336,34 +336,88 @@ This handles the constructs of `egent--header-line-format', since
         (should (equal (buffer-name) name))))))
 
 (ert-deftest egent-current-provider ()
-  (let ((egent-providers '((a :type acp) (b :type acp))))
-    (with-temp-buffer
-      (should (equal (egent--providers) egent-providers))
-      (should (eq (egent--provider) 'a))
-      (setq egent-current-provider 'b)
-      (should (equal (egent--providers) '((b :type acp))))
-      (should (eq (egent--provider) 'b))
-      (setq egent-current-provider '(nope b a))
-      (should (equal (egent--providers) '((b :type acp) (a :type acp))))
-      (setq egent-current-provider 'nope)
-      (should (equal (egent--providers) egent-providers))))
+  (let ((egent-providers '((a :type acp) (b :type acp)))
+        (asked nil))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (push collection asked)
+                 (car (last collection)))))
+      (with-temp-buffer
+        (should (equal (egent--providers) egent-providers))
+        ;; With several providers, ask.
+        (should (eq (egent--read-provider) 'b))
+        (should (equal asked '(("a" "b"))))
+        (setq asked nil)
+        ;; With exactly one, don't.
+        (setq egent-current-provider 'a)
+        (should (equal (egent--providers) '((a :type acp))))
+        (should (eq (egent--read-provider) 'a))
+        (setq egent-current-provider '(nope b a))
+        (should (equal (egent--providers) '((b :type acp) (a :type acp))))
+        (should (eq (egent--read-provider) 'a))
+        (should (equal asked '(("b" "a"))))
+        (setq egent-current-provider 'nope)
+        (should (equal (egent--providers) egent-providers)))))
   (should (safe-local-variable-p 'egent-current-provider '(a b)))
   (should-not (safe-local-variable-p 'egent-current-provider '(a "b"))))
 
-(ert-deftest egent-propagate-current-provider ()
+(ert-deftest egent-set-current-provider ()
+  ;; A new session buffer has the provider of its session as the
+  ;; current provider, whatever it is in the calling buffer.
   (let ((egent-providers `((fake :type acp
                             :command ("python3" ,-agent-script))
                            (other :type acp))))
     (with-temp-buffer
-      (setq egent-current-provider '(fake other))
+      (setq egent-current-provider '(other fake))
       (let ((buffer (egent--new-session 'fake temporary-file-directory)))
         (unwind-protect
             (with-current-buffer buffer
               (should (local-variable-p 'egent-current-provider))
-              (should (equal egent-current-provider '(fake other)))
+              (should (eq egent-current-provider 'fake))
               (let ((-session egent--session))
                 (-wait (lambda () (eq (egent--session-status -session) 'ready)))))
           (kill-buffer buffer))))))
+
+(ert-deftest egent-session-interactive ()
+  ;; The prompts are: the directory, with a prefix argument; the
+  ;; provider, unless there is only one; always the session.
+  (let ((egent-providers `((fake :type acp
+                            :command ("python3" ,-agent-script))
+                           (other :type acp)))
+        (prompts nil)
+        (root (file-name-as-directory temporary-file-directory)))
+    (cl-letf (((symbol-function 'read-directory-name)
+               (lambda (prompt &rest _)
+                 (push (string-remove-suffix ": " prompt) prompts)
+                 root))
+              ((symbol-function 'completing-read)
+               (lambda (prompt &rest _)
+                 (push (car (split-string prompt " (\\|:")) prompts)
+                 (if (string-prefix-p "Provider" prompt) "fake" "")))
+              ((symbol-function 'egent--stored-sessions) (lambda (&rest _) nil)))
+      (let (args)
+        (dolist (case '((nil (egent-current-provider . nil)
+                             ("Provider" "Session (empty for a new one)"))
+                        (4 (egent-current-provider . nil)
+                           ("Directory" "Provider" "Session (empty for a new one)"))
+                        (nil (egent-current-provider . fake)
+                             ("Session (empty for a new one)"))
+                        (4 (egent-current-provider . fake)
+                           ("Directory" "Session (empty for a new one)"))))
+          (pcase-let ((`(,prefix (_ . ,current) ,expected) case))
+            (setq prompts nil)
+            (with-temp-buffer
+              (setq-local egent-current-provider current)
+              (setq-local default-directory root)
+              (let ((current-prefix-arg prefix))
+                (setq args (cadr (interactive-form #'egent-session)))
+                (setq args (eval args t))))
+            (should (equal (reverse prompts)
+                           (mapcar (lambda (p) (car (split-string p " (\\|:")))
+                                   expected)))
+            (should (eq (car args) 'fake))
+            (should (equal (cadr args) root))
+            (should (equal (caddr args) ""))))))))
 
 (ert-deftest egent-completion-at-point ()
   (-with-session

@@ -1199,18 +1199,17 @@ These are the elements of `egent-providers' named by
       egent-providers
       (user-error "No providers; see `egent-providers'")))
 
-(defun -provider (&optional select)
-  "Return the name of the provider of the current context.
-This is the first of `egent--providers'.  If SELECT is non-nil, ask for
-one of all `egent-providers' instead."
-  (if (not select)
-      (car (car (-providers)))
-    (let ((default (symbol-name (car (car (-providers))))))
-      (intern (completing-read (format-prompt "Provider" default)
-                               (mapcar (lambda (provider)
-                                         (symbol-name (car provider)))
-                                       egent-providers)
-                               nil t nil nil default)))))
+(defun -read-provider ()
+  "Return the name of a provider of the current context.
+Ask for it among the providers given by `egent--providers', unless there
+is exactly one."
+  (let ((names (mapcar #'car (-providers))))
+    (if (cdr names)
+        (let ((default (symbol-name (car names))))
+          (intern (completing-read (format-prompt "Provider" default)
+                                   (mapcar #'symbol-name names)
+                                   nil t nil nil default)))
+      (car names))))
 
 (defun -session-buffers (&optional providers directory)
   "Return the live session buffers, most recently used first.
@@ -1274,28 +1273,27 @@ empty, start a new untitled session.  This always makes a new buffer;
 to show an open session, use `egent-pop-to-session' or
 `egent-list-sessions'.
 
-Interactively, start a new untitled session with the provider given by
-`egent-current-provider', in the current project's root or, outside of
-projects, in `default-directory'.  With a prefix argument, ask for the
-provider, the directory and NAME, offering the stored sessions for
-completion."
+Interactively, ask for the provider, among those given by
+`egent-current-provider', unless there is only one.  Then ask for a
+session, offering the stored sessions of the provider for completion;
+an empty answer starts a new session.  The directory is the current
+project's root or, outside of projects, `default-directory'.  With a
+prefix argument, also ask for the directory first."
   (interactive
-   (let* ((select current-prefix-arg)
-          (provider (-provider select))
-          (root (if-let* ((project (project-current)))
+   (let* ((root (if-let* ((project (project-current)))
                     (project-root project)
                   default-directory))
-          (directory (if select
-                         (read-directory-name "Directory: " root nil t)
-                       root)))
+          (directory (if current-prefix-arg
+                         (read-directory-name "Directory: " root root t)
+                       root))
+          (provider (-read-provider)))
      (list provider
            directory
-           (when select
-             (completing-read
-              "Session (empty for a new one): "
-              (mapcar (lambda (stored)
-                        (or (plist-get stored :title) (plist-get stored :id)))
-                      (-stored-sessions provider directory)))))))
+           (completing-read
+            "Session (empty for a new one): "
+            (mapcar (lambda (stored)
+                      (or (plist-get stored :title) (plist-get stored :id)))
+                    (-stored-sessions provider directory))))))
   (let* ((directory (file-name-as-directory (expand-file-name directory)))
          (name (unless (string-empty-p name) name))
          (stored (when name
@@ -1316,22 +1314,21 @@ completion."
 (defun -new-session (provider directory &optional id title)
   "Start a session with PROVIDER in DIRECTORY and return its buffer.
 If ID is non-nil, resume the stored session with that id.  TITLE is the
-title of the session, if known.  The new buffer inherits
-`egent-current-provider'.  Prompts sent while the session starts are
-queued."
+title of the session, if known.  In the new buffer,
+`egent-current-provider' is PROVIDER.  Prompts sent while the session
+starts are queued."
   (let* ((session (-session-create provider
                                    :directory directory
                                    :id id
                                    :title title
                                    :updated (let ((current-time-list nil))
                                               (current-time))))
-         (current egent-current-provider)
          (buffer (generate-new-buffer (-expand egent-buffer-name session))))
     (setf (-session-buffer session) buffer)
     (with-current-buffer buffer
       (setq default-directory directory)
       (egent-session-mode)
-      (setq egent-current-provider current
+      (setq egent-current-provider provider
             -session session)
       (-update-prompt)
       (-notice session (format "%s %s in %s…"
