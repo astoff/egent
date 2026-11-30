@@ -742,3 +742,28 @@ This handles the constructs of `egent--header-line-format', since
 
 (provide 'egent-tests)
 ;;; egent-tests.el ends here
+
+(ert-deftest egent-stored-session-table ()
+  (let* ((table (egent--stored-session-table
+                 'fake '((:id "a" :title "First" :directory "/tmp/x/"
+                    :updated "2026-01-02T03:04:05Z")
+                   (:id "b")
+                   (:id "c" :title "Newer" :updated "2026-02-01T00:00:00Z"))))
+         (metadata (completion-metadata "" table nil))
+         (annotate (completion-metadata-get metadata 'annotation-function))
+         (annotation (funcall annotate "First")))
+    (should (equal (all-completions "" table) '("Newer" "First" "b")))
+    (should (eq (completion-metadata-get metadata 'category) 'egent-session))
+    (should (string-match-p "/tmp/x/\\'" annotation))
+    (should (string-match-p "\\` +fake +.*2026-01-02" annotation))
+    ;; The annotation starts with a space up to the column after the
+    ;; longest candidate, at least 20.
+    (should (equal (get-text-property 0 'display annotation)
+                   '(space :align-to (+ left 20))))
+    (should (equal (substring-no-properties
+                    (egent--truncate-start "~/abcdefghij/klmnop/" 12))
+                   "…hij/klmnop/"))
+    (should (equal (egent--truncate-start "~/short/" 12) "~/short/"))
+    ;; Without time and directory, only the provider is left.
+    (should (equal (string-trim (substring-no-properties (funcall annotate "b")))
+                   "fake"))))

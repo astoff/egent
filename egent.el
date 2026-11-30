@@ -1261,6 +1261,82 @@ and DIRECTORY."
     (funcall (-backend-function (plist-get config :type) '-list-sessions)
              provider directory)))
 
+(defvar -session-history nil
+  "Minibuffer history of the sessions chosen with `egent-session'.")
+
+(defun -stored-session-time (stored)
+  "Return the time of the last update of STORED, a stored session, or nil."
+  (when-let* ((updated (plist-get stored :updated)))
+    (ignore-errors
+      (let ((current-time-list nil))
+        (encode-time (parse-time-string updated))))))
+
+(defun -truncate-start (string width)
+  "Truncate STRING to WIDTH columns, replacing its start with an ellipsis.
+Return STRING with a `help-echo' property of the full text if truncated."
+  (if (<= (string-width string) width)
+      string
+    (let ((ellipsis (if (char-displayable-p ?…) "…" "...")))
+      (propertize (concat ellipsis
+                          (truncate-string-to-width
+                           string (string-width string)
+                           (- (string-width string) (- width (string-width ellipsis)))))
+                  'help-echo string))))
+
+(defun -stored-session-annotation (provider stored column)
+  "Return the completion annotation of STORED, a stored session of PROVIDER.
+Like `marginalia-annotate-buffer', it shows the provider, the time of
+the last update and the directory, truncated at its start to at most 40
+columns.  The annotation starts at COLUMN of the window."
+  (let* ((face 'completions-annotations)
+         (rest (concat
+                "  " (propertize (symbol-name provider) 'face face)
+                "  " (propertize (format "%-12s"
+                                         (-format-time
+                                          (-stored-session-time stored)))
+                                 'face face)
+                "  " (propertize
+                      (-truncate-start
+                       (if-let* ((directory (plist-get stored :directory)))
+                           (abbreviate-file-name directory)
+                         "")
+                       40)
+                      'face face))))
+    (concat (propertize " " 'display `(space :align-to (+ left ,column)))
+            rest)))
+
+(defun -stored-session-table (provider sessions)
+  "Return a completion table for the titles of SESSIONS, stored by PROVIDER.
+Candidates are annotated by `egent--stored-session-annotation' and kept
+most recently updated first.  The annotations are aligned like those of
+`marginalia-mode' with `marginalia-align' set to `left': at the width of
+the longest candidate, rounded up to a multiple of 10, and at least 20."
+  (let* ((candidates (mapcar (lambda (stored)
+                              (cons (or (plist-get stored :title)
+                                        (plist-get stored :id))
+                                    stored))
+                            (sort sessions
+                                  :key (lambda (stored)
+                                         (if-let* ((time (-stored-session-time stored)))
+                                             (float-time time)
+                                           0))
+                                  :reverse t)))
+         (column (* 10 (ceiling (apply #'max 20
+                                       (mapcar (lambda (c) (string-width (car c)))
+                                               candidates))
+                                10))))
+    (lambda (string predicate action)
+      (if (eq action 'metadata)
+          `(metadata
+            (category . egent-session)
+            (display-sort-function . identity)
+            (cycle-sort-function . identity)
+            (annotation-function
+             . ,(lambda (candidate)
+                  (when-let* ((stored (cdr (assoc candidate candidates))))
+                    (-stored-session-annotation provider stored column)))))
+        (complete-with-action action candidates string predicate)))))
+
 (defvar -stored-sessions-cache nil
   "The last result of `egent--stored-sessions', as (KEY TIME . SESSIONS).")
 
@@ -1317,9 +1393,9 @@ prefix argument, also ask for the directory first."
            directory
            (completing-read
             "Session (empty for a new one): "
-            (mapcar (lambda (stored)
-                      (or (plist-get stored :title) (plist-get stored :id)))
-                    (-stored-sessions provider directory))))))
+            (-stored-session-table provider
+                                   (-stored-sessions provider directory))
+            nil nil nil '-session-history))))
   (let* ((directory (file-name-as-directory (expand-file-name directory)))
          (name (unless (string-empty-p name) name))
          (stored (when name
@@ -1579,11 +1655,7 @@ has no id yet."
   "Return the session list entry of STORED, a stored session of PROVIDER."
   (list (cons provider (plist-get stored :id))
         (vector (propertize "stored" 'face 'shadow)
-                (-format-time (when-let* ((updated (plist-get stored :updated)))
-                                (ignore-errors
-                                  (let ((current-time-list nil))
-                                    (encode-time
-                                     (parse-time-string updated))))))
+                (-format-time (-stored-session-time stored))
                 (symbol-name provider)
                 (truncate-string-to-width (or (plist-get stored :title) "") 40
                                           nil nil t)
