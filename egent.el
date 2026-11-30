@@ -516,6 +516,19 @@ into `font-lock-face' (see `egent--freeze-faces')."
     (when (memq (-block-type block) '(message user))
       (-redisplay-block block))))
 
+(defmacro -following-output (&rest body)
+  "Run BODY, which changes the text before the prompt, and scroll to follow.
+Afterwards, in each window showing the buffer with point at the end of
+the buffer, scroll such that point is on the last line, as
+`comint-postoutput-scroll-to-bottom' does.  Other windows are left
+alone."
+  (declare (indent 0) (debug t))
+  `(prog1 (progn ,@body)
+     (dolist (window (get-buffer-window-list nil nil t))
+       (when (= (window-point window) (point-max))
+         (with-selected-window window
+           (recenter (- -1 scroll-margin)))))))
+
 (defun -add-block (type data &optional id hidden streaming)
   "Insert a new block of TYPE with DATA before the prompt and return it.
 ID, HIDDEN and STREAMING are the initial values of these slots."
@@ -527,14 +540,15 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
   (let ((block (-block-make :type type :id id :data data
                             :hidden hidden :streaming streaming))
         (inhibit-read-only t))
-    (save-excursion
-      (goto-char -output)
-      (let ((start (point)))
-        (-insert-block block)
-        (setf (-block-start block) (copy-marker start)
-              (-block-end block) (point-marker))
-        (insert (propertize "\n\n" 'field 'output))))
-    (-collapse-block block)
+    (-following-output
+      (save-excursion
+        (goto-char -output)
+        (let ((start (point)))
+          (-insert-block block)
+          (setf (-block-start block) (copy-marker start)
+                (-block-end block) (point-marker))
+          (insert (propertize "\n\n" 'field 'output))))
+      (-collapse-block block))
     (when id (puthash id block -blocks))
     (when (and (memq type '(thought tool)) (not hidden))
       (setq -latest-activity block))
@@ -545,24 +559,26 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
   (let ((inhibit-read-only t)
         (start (-block-start block))
         (end (-block-end block)))
-    (save-excursion
-      (goto-char start)
-      (delete-region start end)
-      (-insert-block block)
-      (set-marker end (point))))
-  (-collapse-block block))
+    (-following-output
+      (save-excursion
+        (goto-char start)
+        (delete-region start end)
+        (-insert-block block)
+        (set-marker end (point)))
+      (-collapse-block block))))
 
 (defun -append-to-block (block string)
   "Insert STRING at the end of BLOCK."
   (let ((inhibit-read-only t)
         (end (-block-end block)))
-    (save-excursion
-      (goto-char end)
-      (insert string)
-      (-add-block-properties block end (point))
-      (when (-block-hidden block)
-        (put-text-property end (point) 'invisible 'egent-hidden))
-      (set-marker end (point)))))
+    (-following-output
+      (save-excursion
+        (goto-char end)
+        (insert string)
+        (-add-block-properties block end (point))
+        (when (-block-hidden block)
+          (put-text-property end (point) 'invisible 'egent-hidden))
+        (set-marker end (point))))))
 
 (defun -collapse-block (block)
   "Show BLOCK in the buffer collapsed or expanded, according to its state.
@@ -990,14 +1006,18 @@ Signal an error if the visiting buffer has unsaved changes."
   (setq -prompt (if -session (-expand egent-prompt-format -session) ""))
   (when-let* ((proc (get-buffer-process (current-buffer)))
               (start (marker-position -output)))
-    (let ((inhibit-read-only t))
+    (let* ((inhibit-read-only t)
+           (end (process-mark proc))
+           (old-length (- end start)))
+      ;; Insert the new prompt before deleting the old one, so that
+      ;; point at the old prompt ends up after the new one.
       (save-excursion
-        (delete-region start (process-mark proc))
         (goto-char start)
         (insert (-prompt-string))
         (-freeze-faces start (point))
+        (delete-region (point) (+ (point) old-length))
         (set-marker -output start)
-        (set-marker (process-mark proc) (point))))))
+        (set-marker end (point))))))
 
 (defun -insert-prompt ()
   "Insert a new prompt at the end of the buffer.
@@ -1331,6 +1351,7 @@ starts are queued."
       (setq egent-current-provider provider
             -session session)
       (-update-prompt)
+      (goto-char (point-max))
       (-notice session (format "%s %s in %s…"
                                (if id "Resuming" "Starting")
                                provider (abbreviate-file-name directory))))

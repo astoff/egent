@@ -540,6 +540,73 @@ This handles the constructs of `egent--header-line-format', since
       (setq egent-providers saved
             egent--stored-sessions-cache nil))))
 
+(ert-deftest egent-session-point ()
+  ;; Point is at the end of the buffer when a session buffer is created,
+  ;; while the history of a resumed session is replayed and after that,
+  ;; also in the window.
+  (let ((saved egent-providers))
+    (setq egent-providers `((fake :type acp
+                             :command ("python3" ,-agent-script))))
+    (unwind-protect
+        (save-window-excursion
+          (dolist (id '(nil "stored-1"))
+            (let* ((buffer (egent--new-session 'fake temporary-file-directory
+                                               id (and id "Old session")))
+                   (-session (buffer-local-value 'egent--session buffer)))
+              (unwind-protect
+                  (progn
+                    (should (= (with-current-buffer buffer (point))
+                               (with-current-buffer buffer (point-max))))
+                    (pop-to-buffer buffer)
+                    (should (= (window-point) (point-max)))
+                    (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+                    (should (= (point) (point-max)))
+                    (should (= (window-point) (point-max)))
+                    ;; Also in a window that is not selected, when the
+                    ;; prompt changes.
+                    (let ((window (display-buffer
+                                   buffer '(display-buffer-pop-up-window))))
+                      (set-window-point window (point-max))
+                      (with-current-buffer buffer
+                        (egent--update-info -session :title "Other title"))
+                      (should (= (window-point window) (point-max)))))
+                (let ((kill-buffer-query-functions nil))
+                  (kill-buffer buffer))))))
+      (setq egent-providers saved
+            egent--stored-sessions-cache nil))))
+
+(ert-deftest egent-scroll-to-bottom ()
+  ;; With point at the end of the buffer, the window scrolls to show it
+  ;; on its last line when output arrives, as in comint.
+  (save-window-excursion
+    (let ((buffer (generate-new-buffer " *egent-scroll*")))
+      (unwind-protect
+          (progn
+            (switch-to-buffer buffer)
+            (egent-session-mode)
+            (let* ((window (selected-window))
+                   (session (egent--acp-session-create
+                             :buffer buffer :provider 'fake
+                             :directory temporary-file-directory))
+                   (row (lambda ()
+                          (count-screen-lines (window-start window) (point) t window)))
+                   (height (window-body-height window)))
+              (setq-local egent--session session)
+              (egent--update-prompt)
+              (goto-char (point-max))
+              (dotimes (i (* 3 height))
+                (egent--notice session (format "Line %d" i))
+                (should (= (point) (point-max)))
+                (should (<= (funcall row) height)))
+              (should (> (window-start window) (point-min)))
+              (should (= (funcall row) (- height scroll-margin)))
+              ;; Point somewhere else: the window doesn't scroll.
+              (goto-char (point-min))
+              (set-window-start window (point-min))
+              (egent--notice session "One more")
+              (should (= (window-start window) (point-min)))))
+        (kill-buffer buffer)))))
+
 (ert-deftest egent-collapsed-label ()
   ;; Collapsed tool calls show their title up to the first line break or
   ;; `fill-column', expanded ones all of it.
