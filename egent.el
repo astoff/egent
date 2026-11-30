@@ -87,7 +87,7 @@ The customization interface offers ready-made PLISTs for some agents."
                                (:type acp :command ("gemini" "--experimental-acp")))
                         (const :tag "OpenCode" (:type acp :command ("opencode" "acp")))
                         (const :tag "T3" (:type t3))
-                        (plist :tag "Custom provider"))))
+                        (sexp :tag "Custom provider"))))
 
 (defcustom egent-current-provider nil
   "Name of the provider to use, or a list of names, or nil for all.

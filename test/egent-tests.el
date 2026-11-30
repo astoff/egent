@@ -117,7 +117,11 @@ This handles the constructs of `egent--header-line-format', since
       (should (string-match-p "mode: Ask" header))
       (should (string-match-p "model: Fast" header))
       ;; The prompt comes last.
-      (should (string-suffix-p "\nfake> " (buffer-string))))))
+      (should (string-suffix-p "\nfake> " (buffer-string)))
+      (should (equal (egent--acp-session-auth-status -session)
+                     '((state . "authenticated")
+                       (accounts . [((label . "Fake account")
+                                     (active . t))])))))))
 
 (ert-deftest egent-message-and-thought ()
   (-with-session

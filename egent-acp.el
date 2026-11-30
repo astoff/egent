@@ -42,6 +42,8 @@
   "A session with an ACP agent."
   (client nil :documentation "The acp.el client.")
   (capabilities nil :documentation "The agent's capabilities.")
+  (auth-status nil :documentation "\
+The params of the latest `auth/status_update' notification, as sent.")
   (tool-calls (make-hash-table :test #'equal) :documentation "\
 Hash table from tool call ids to alists with their accumulated state."))
 
@@ -276,10 +278,13 @@ Then show the tool call.  Return the tool call id."
   (let-alist notification
     ;; Agents may send updates before the response that tells us the
     ;; session id.  Each client serves one session, so accept those.
-    (if (and (equal .method "session/update")
-             (member (-session-id session) (list nil .params.sessionId)))
-        (-acp-handle-update session .params.update)
-      (-log "Unhandled notification: %S" notification))))
+    (pcase .method
+      ((and "session/update"
+            (guard (member (-session-id session) (list nil .params.sessionId))))
+       (-acp-handle-update session .params.update))
+      ("auth/status_update"
+       (setf (-acp-session-auth-status session) .params))
+      (_ (-log "Unhandled notification: %S" notification)))))
 
 (defun -acp-permission-options (options)
   "Convert the ACP permission OPTIONS for `egent--request-permission'."
@@ -348,7 +353,8 @@ Then show the tool call.  Return the tool call id."
   "Create the acp.el client of SESSION and subscribe to its messages."
   (let* ((config (-session-config session))
          (command (or (plist-get config :command)
-                      (error "Agent %s has no :command" (-session-provider session))))
+                      (user-error "Provider %s has no :command"
+                                  (-session-provider session))))
          (buffer (-session-buffer session))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command)

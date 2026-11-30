@@ -177,6 +177,10 @@ def main():
                          "agentCapabilities": {"loadSession": True,
                                                "sessionCapabilities": {"list": {}}},
                          "authMethods": []})
+            send({"jsonrpc": "2.0", "method": "auth/status_update",
+                  "params": {"state": "authenticated",
+                             "accounts": [{"label": "Fake account",
+                                           "active": True}]}})
         elif method == "session/list":
             respond(id, {"sessions": [
                 {"sessionId": "stored-1", "cwd": params.get("cwd", "/tmp"),
