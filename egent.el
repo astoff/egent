@@ -230,7 +230,10 @@ Available modes, a list of (ID NAME DESCRIPTION).")
 Config options, a list of plists with keys :id, :name, :category,
 :type, :value and :choices.  The latter is a list of (VALUE . NAME).")
   (commands nil :documentation "\
-Available slash commands, a list of (NAME . DESCRIPTION).")
+Available slash commands, an alist whose entries have the form
+(NAME (annotation . ANNOTATION) (description . DESCRIPTION)).  The
+annotation is shown next to the name when completing, for example a
+hint about the input the command takes.  Both are strings or nil.")
   (usage nil :documentation "\
 Context usage, a plist with keys :used, :size and :cost.  The cost is
 a cons (AMOUNT . CURRENCY).")
@@ -1035,24 +1038,46 @@ the empty string, so that RET on them sends nothing."
          (pos-eol))
       "")))
 
-(defun -complete-command ()
-  "Complete the name of a slash command of the agent at the prompt.
-This is a member of `completion-at-point-functions'."
+(defun -completion-at-point ()
+  "Complete the word at point in the prompt input.
+A word starting with a slash at the beginning of the input completes to
+the slash commands of the agent; one starting with @ completes to file
+names.  This is a member of `completion-at-point-functions'."
   (when-let* ((session -session)
-              (commands (-session-commands session))
               (pmark (process-mark (get-buffer-process (current-buffer))))
-              ((eq (char-after pmark) ?/))
+              ((<= pmark (point)))
+              (start (save-excursion
+                       (skip-chars-backward "^ \t\n" pmark)
+                       (point)))
               (end (save-excursion
-                     (goto-char pmark)
                      (skip-chars-forward "^ \t\n")
-                     (point)))
-              ((<= (1+ pmark) (point) end)))
-    (list (1+ pmark) end (mapcar #'car commands)
-          :annotation-function
-          (lambda (name)
-            (when-let* ((description (cdr (assoc name commands))))
-              (concat "  " description)))
-          :exclusive 'no)))
+                     (point))))
+    (pcase (char-after start)
+      ((and ?/ (guard (= start pmark)))
+       (let* ((commands (-session-commands session))
+              (metadata `(metadata
+                          (category . egent-command)
+                          (annotation-function
+                           . ,(lambda (name)
+                                (let-alist (cdr (assoc name commands))
+                                  (when .annotation (concat " " .annotation)))))
+                          (company-doc-buffer
+                           . ,(lambda (name)
+                                (let-alist (cdr (assoc name commands))
+                                  (when .description
+                                    (with-current-buffer (get-buffer-create " *egent-doc*")
+                                      (erase-buffer)
+                                      (insert .description)
+                                      (unless (search-backward "\n" nil t)
+                                        (fill-region (point-min) (point-max)))
+                                      (current-buffer)))))))))
+         (list (1+ start) end
+               (lambda (string predicate action)
+                 (if (eq action 'metadata)
+                     metadata
+                   (complete-with-action action commands string predicate))))))
+      (?@
+       (list (1+ start) end #'completion-file-name-table)))))
 
 (defun -mode-line-process ()
   "Return the status shown in the mode line of a session buffer."
@@ -1136,7 +1161,8 @@ Prompts sent while the agent is working are queued.
   (set-marker-insertion-type -output t)
   (add-to-invisibility-spec '(egent-hidden . t))
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
-  (add-hook 'completion-at-point-functions #'-complete-command nil t)
+  (setq-local indent-line-function #'ignore)
+  (add-hook 'completion-at-point-functions #'-completion-at-point nil t)
   (visual-line-mode 1)
   ;; As in ielm, a process provides the process mark and the
   ;; machinery behind `comint-send-input'.  The actual communication

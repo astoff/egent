@@ -258,7 +258,9 @@ Then show the tool call.  Return the tool call id."
       ("available_commands_update"
        (-update-info session
                      :commands (mapcar (lambda (c)
-                                         (let-alist c (cons .name .description)))
+                                         (let-alist c
+                                           `(,.name (annotation . ,.input.hint)
+                                                    (description . ,.description))))
                                        .availableCommands)))
       ("current_mode_update"
        (-update-info session :mode .currentModeId))

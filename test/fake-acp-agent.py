@@ -192,6 +192,10 @@ def main():
             respond(id, {"modes": modes(), "configOptions": config_options()})
         elif method == "session/new":
             update(sessionUpdate="agent_message_chunk", content=text("Banner"))
+            update(sessionUpdate="available_commands_update", availableCommands=[
+                {"name": "compact", "description": "Compact the context",
+                 "input": {"hint": "focus"}},
+                {"name": "clear", "description": "Start over", "input": None}])
             respond(id, {"sessionId": SESSION, "modes": modes(),
                          "configOptions": config_options()})
         elif method == "session/set_mode":

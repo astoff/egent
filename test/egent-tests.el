@@ -365,16 +365,38 @@ This handles the constructs of `egent--header-line-format', since
                 (-wait (lambda () (eq (egent--session-status -session) 'ready)))))
           (kill-buffer buffer))))))
 
-(ert-deftest egent-complete-command ()
+(ert-deftest egent-completion-at-point ()
   (-with-session
-    (egent--update-info -session :commands '(("compact" . "Compact the context")
-                                             ("clear" . "Start over")))
+    (should (equal (egent--session-commands -session)
+                   '(("compact" (annotation . "focus")
+                      (description . "Compact the context"))
+                     ("clear" (annotation)
+                      (description . "Start over")))))
     (goto-char (point-max))
     (insert "/comp")
+    (pcase-let* ((`(,start ,end ,table) (egent--completion-at-point))
+                 (metadata (completion-metadata "" table nil))
+                 (annotate (completion-metadata-get metadata 'annotation-function))
+                 (doc-buffer (completion-metadata-get metadata 'company-doc-buffer)))
+      (should (equal (buffer-substring start end) "comp"))
+      ;; The annotation is the input hint, the documentation the description.
+      (should (equal (funcall annotate "compact") " focus"))
+      (should-not (funcall annotate "clear"))
+      (with-current-buffer (funcall doc-buffer "compact")
+        (should (equal (buffer-string) "Compact the context"))))
     (completion-at-point)
     (should (string-suffix-p "fake> /compact" (buffer-string)))
     ;; Not a command if the input doesn't start with a slash.
-    (should-not (progn (insert " /cl") (egent--complete-command)))))
+    (should-not (progn (insert " /cl") (egent--completion-at-point)))
+    ;; A word starting with @ completes to files, anywhere in the input.
+    (let ((file (make-temp-file "egent-capf")))
+      (unwind-protect
+          (progn
+            (insert " @" (substring (file-name-nondirectory file) 0 -2))
+            (completion-at-point)
+            (should (string-suffix-p (concat " @" (file-name-nondirectory file))
+                                     (buffer-string))))
+        (delete-file file)))))
 
 (ert-deftest egent-list-sessions ()
   ;; The list is printed in futur continuations, which don't see `let'
