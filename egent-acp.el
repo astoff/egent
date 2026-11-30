@@ -48,9 +48,10 @@ The params of the latest `auth/status_update' notification, as sent.")
 Hash table from tool call ids to alists with their accumulated state."))
 
 ;;;###autoload
-(cl-defmethod -make-session ((_ (eql acp)) &rest args)
-  (require 'egent-acp)
-  (apply #'-acp-session-create args))
+(progn
+  (autoload '-acp-session-create "egent-acp")
+  (put 'acp '-create-session #'-acp-session-create)
+  (put 'acp '-list-sessions #'-acp-list-sessions))
 
 ;;; Requests
 
@@ -444,8 +445,10 @@ futur of the response."
     (-with-session session (-finalize-last-block))
     result))
 
-(cl-defmethod -session-list ((session -acp-session) directory)
-  (let* ((config (-session-config session))
+;;;###autoload
+(defun -acp-list-sessions (provider directory)
+  "Return a futur of the sessions stored by PROVIDER in DIRECTORY."
+  (let* ((config (cdr (assq provider egent-providers)))
          (command (plist-get config :command))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command)

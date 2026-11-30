@@ -267,11 +267,23 @@ If ID is an existing item id, update that item."
     (-send "hello")
     (should (equal (egent--session-id -session) "thread-1"))
     (let ((stored (futur-blocking-wait-to-get-result
-                   (egent--session-list (egent--session-create 't3)
-                                        temporary-file-directory))))
+                   (egent--provider-sessions 't3 temporary-file-directory))))
       (should (equal (plist-get (car stored) :title) "Old thread"))
       (should (equal (plist-get (car stored) :directory)
                      (directory-file-name temporary-file-directory))))
+    ;; The directory of a thread is the root of its project: threads are
+    ;; listed for a directory only if their project is inside it.
+    (let ((list-in (lambda (directory)
+                     (setq -t3-calls nil)
+                     (cons (length (futur-blocking-wait-to-get-result
+                                    (egent--provider-sessions 't3 directory)))
+                           (alist-get "t3_thread_list" -t3-calls nil nil #'equal)))))
+      (should (equal (funcall list-in "/") '(1 :projectId "project-1" :cursor 0 :limit 100)))
+      (should (equal (funcall list-in temporary-file-directory)
+                     '(1 :projectId "project-1" :cursor 0 :limit 100)))
+      (should (equal (funcall list-in (expand-file-name "sub/" temporary-file-directory))
+                     '(0)))
+      (should (equal (funcall list-in nil) '(1 :allProjects t :cursor 0 :limit 100))))
     (let ((buffer (egent--new-session 't3 temporary-file-directory
                                         "thread-1" "Resumed")))
       (unwind-protect

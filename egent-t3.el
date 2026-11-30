@@ -130,9 +130,10 @@ Texts of prompts sent from Emacs whose user messages are not yet seen.")
   (timer nil :documentation "Timer of the idle polling."))
 
 ;;;###autoload
-(cl-defmethod -make-session ((_ (eql t3)) &rest args)
-  (require 'egent-t3)
-  (apply #'-t3-session-create args))
+(progn
+  (autoload '-t3-session-create "egent-t3")
+  (put 't3 '-create-session #'-t3-session-create)
+  (put 't3 '-list-sessions #'-t3-list-sessions))
 
 ;;; Persistent state
 
@@ -970,33 +971,53 @@ register one, if `egent-t3-create-projects' allows."
             (plist-get created :projectId)
             (plist-get (plist-get created :project) :id)))))))
 
-(cl-defmethod -session-list ((_ -t3-session) directory)
+(defun -t3-project-threads (project-id)
+  "Return a futur of the threads of the project with PROJECT-ID.
+If PROJECT-ID is nil, return the threads of all projects."
+  (named-let page ((cursor 0) (threads nil))
+    (futur-let* ((value <- (-t3-call "t3_thread_list"
+                                     `(,@(if project-id
+                                             `(:projectId ,project-id)
+                                           '(:allProjects t))
+                                       :cursor ,cursor :limit 100)))
+                 (threads (append threads (-t3-list (plist-get value :threads)))))
+      (if-let* ((next (plist-get value :nextCursor)))
+          (page next threads)
+        threads))))
+
+;;;###autoload
+(defun -t3-list-sessions (_provider directory)
+  "Return a futur of the threads in DIRECTORY, or of all threads if nil."
+  ;; The directory of a thread is the workspace root of its project, so
+  ;; the threads in DIRECTORY are those of the projects inside it.
   (futur-let* ((projects <- (-t3-projects))
-               (project (and directory (-t3-project-of directory projects))))
-    (when (or project (not directory))
-      (named-let page ((cursor 0) (threads nil))
-        (futur-let* ((value <- (-t3-call "t3_thread_list"
-                                         `(,@(if project
-                                                 `(:projectId ,(plist-get project :id))
-                                               '(:allProjects t))
-                                           :cursor ,cursor :limit 100)))
-                     (threads (append threads (-t3-list (plist-get value :threads)))))
-          (if-let* ((next (plist-get value :nextCursor)))
-              (page next threads)
-            (mapcar (lambda (thread)
-                      (list :id (plist-get thread :threadId)
-                            :title (plist-get thread :title)
-                            :directory
-                            (plist-get (seq-find (lambda (p)
-                                                   (equal (plist-get p :id)
-                                                          (plist-get thread :projectId)))
-                                                 projects)
-                                       :workspaceRoot)
-                            :updated (plist-get thread :updatedAt)))
-                    threads)))))))
-
-;;; Backend methods
-
+               (threads <-
+                (if (not directory)
+                    (-t3-project-threads nil)
+                  (named-let each ((todo (seq-filter
+                                          (lambda (p)
+                                            (and (plist-get p :workspaceRoot)
+                                                 (file-in-directory-p
+                                                  (plist-get p :workspaceRoot)
+                                                  directory)))
+                                          projects))
+                                   (threads nil))
+                    (if (not todo)
+                        (futur-done threads)
+                      (futur-let* ((more <- (-t3-project-threads
+                                             (plist-get (car todo) :id))))
+                        (each (cdr todo) (append threads more))))))))
+    (mapcar (lambda (thread)
+              (list :id (plist-get thread :threadId)
+                    :title (plist-get thread :title)
+                    :directory
+                    (plist-get (seq-find (lambda (p)
+                                           (equal (plist-get p :id)
+                                                  (plist-get thread :projectId)))
+                                         projects)
+                               :workspaceRoot)
+                    :updated (plist-get thread :updatedAt)))
+            threads)))
 (defun -t3-initial-selection (session)
   "Choose the provider and model of SESSION from its config and the defaults."
   (let* ((config (-session-config session))

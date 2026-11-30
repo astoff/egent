@@ -39,10 +39,10 @@
 ;; `egent-pop-to-session' shows the session of the current project and
 ;; `egent-list-sessions' lists the sessions.
 ;;
-;; Writing a backend: define a struct including `egent--session', an
-;; autoloaded method of `egent--make-session' for the backend symbol
-;; that requires the backend's file, and methods of the generic
-;; functions in the "Backend protocol" section below.  Backends report
+;; Writing a backend: define a struct including `egent--session',
+;; autoloaded `-create-session' and `-list-sessions' properties of the
+;; backend symbol (see `egent--backend-function'), and methods of the
+;; generic functions in the "Backend protocol" section below.  Backends report
 ;; what happens with the functions of the "Frontend protocol" section.
 ;; Asynchronous operations return futurs (see futur.el).
 
@@ -280,26 +280,18 @@ waiting for FUTUR."
 
 ;;; Backend protocol
 
-(cl-defgeneric -make-session (backend &rest args)
-  "Return a new session object for BACKEND, a symbol.
-ARGS are keyword arguments to initialize the slots of `egent--session'.
-Backends should autoload their method and require their own file in it,
-so that starting a session loads the backend.")
+(defun -backend-function (backend property)
+  "Return the function that BACKEND, a symbol, provides as PROPERTY.
+Backends set the properties `-create-session' and `-list-sessions' of
+their symbol, in an autoloaded form, so that using the backend loads it."
+  (or (get backend property)
+      (user-error "%s is not a known Egent backend" backend)))
 
 (cl-defgeneric -session-start (session)
   "Start SESSION, that is, launch the agent and create a session.
 If the id of SESSION is non-nil, resume the stored session with that
 id, showing its history.  Return a futur that completes when the
 session is ready for prompts.")
-
-(cl-defgeneric -session-list (session directory)
-  "List the sessions stored by the provider of SESSION.
-SESSION is a session that was not started, and serves only to find the
-backend and provider.  If DIRECTORY is non-nil, list only the sessions
-in that directory or, if the backend has a notion of projects, the
-project containing it.  Return a futur of a list of plists with keys
-:id, :title, :directory and :updated (an ISO 8601 time string), where
-only :id is mandatory.")
 
 (cl-defgeneric -session-prompt (session text)
   "Send the prompt TEXT, a string, to SESSION, starting a prompt turn.
@@ -1252,14 +1244,29 @@ initialize further slots of `egent--session'."
                      (error "Unknown provider: %s" provider)))
          (backend (or (plist-get config :type)
                       (error "Provider %s has no :type" provider))))
-    (apply #'-make-session backend :provider provider :config config args)))
+    (apply (-backend-function backend '-create-session)
+           :provider provider :config config args)))
+
+(defun -provider-sessions (provider directory)
+  "List the sessions stored by PROVIDER, a key of `egent-providers'.
+If DIRECTORY is non-nil, list only the sessions in that directory or, if
+the backend has a notion of projects, those of the projects inside it.
+Return a futur of a list of plists with keys :id, :title, :directory and
+:updated (an ISO 8601 time string), where only :id is mandatory.
+
+The backend provides a `-list-sessions' function, called with PROVIDER
+and DIRECTORY."
+  (let ((config (or (cdr (assq provider egent-providers))
+                    (error "Unknown provider: %s" provider))))
+    (funcall (-backend-function (plist-get config :type) '-list-sessions)
+             provider directory)))
 
 (defvar -stored-sessions-cache nil
   "The last result of `egent--stored-sessions', as (KEY TIME . SESSIONS).")
 
 (defun -stored-sessions (provider directory)
   "Return the sessions stored by PROVIDER in DIRECTORY, waiting for them.
-The result is as for `egent--session-list', or nil if listing the
+The result is as for `egent--provider-sessions', or nil if listing the
 sessions fails.  A result at most a few seconds old is reused, so that
 `egent-session' lists the sessions only once when it offers them for
 completion and then looks up the chosen one."
@@ -1273,8 +1280,7 @@ completion and then looks up the chosen one."
       (_
        (let ((sessions (futur-blocking-wait-to-get-result
                         (-futur-call (lambda ()
-                                       (-session-list (-session-create provider)
-                                                      (cdr key))))
+                                       (-provider-sessions provider (cdr key))))
                         (lambda (err)
                           (-log "Listing the sessions of %s failed: %s"
                                 provider (error-message-string err))
@@ -1509,13 +1515,15 @@ current directory."
 
 ;; The session list shows the open sessions and the sessions stored by
 ;; the providers, which can be resumed from there.
-
-(defvar-local -list-directory nil
-  "Directory whose stored sessions the session list shows, or nil for all.")
+;;
+;; In a session list buffer, `list-buffers-directory' is the directory
+;; whose sessions the list shows, or nil for all of them.  This is a
+;; slight abuse of the variable, which is meant for the directory of
+;; buffers that don't visit files, but it saves a variable of our own.
 
 (defvar-local -stored nil
   "Alist (PROVIDER . SESSIONS) of the stored sessions in the session list.
-SESSIONS is a list of plists, as returned by `egent--session-list'.")
+SESSIONS is a list of plists, as returned by `egent--provider-sessions'.")
 
 (defvar-local -pending 0
   "Number of providers whose stored sessions are being listed.")
@@ -1589,7 +1597,10 @@ has no id yet."
          (open (seq-filter
                 (lambda (buffer)
                   (when-let* ((session (buffer-local-value '-session buffer)))
-                    (memq (-session-provider session) providers)))
+                    (and (memq (-session-provider session) providers)
+                         (or (not list-buffers-directory)
+                             (file-in-directory-p (-session-directory session)
+                                                  list-buffers-directory)))))
                 (buffer-list)))
          (ids (mapcar (lambda (buffer)
                         (let ((session (buffer-local-value '-session buffer)))
@@ -1608,7 +1619,7 @@ has no id yet."
   "Ask the current providers for their stored sessions, for the session list.
 Update the list as the answers come in."
   (let ((buffer (current-buffer))
-        (directory -list-directory))
+        (directory list-buffers-directory))
     (setq -stored nil
           -pending 0)
     (dolist (provider (seq-filter #'-provider-available-p (-providers)))
@@ -1617,7 +1628,7 @@ Update the list as the answers come in."
         (incf -pending)
         (futur-bind
          (-futur-call (lambda ()
-                        (-session-list (-session-create name) directory)))
+                        (-provider-sessions name directory)))
          (lambda (sessions)
            (-update-stored-sessions buffer name sessions))
          (lambda (err)
@@ -1665,7 +1676,7 @@ If the session at point is stored, resume it in a new buffer."
              (-new-session provider
                            (file-name-as-directory
                             (or (plist-get stored :directory)
-                                -list-directory
+                                list-buffers-directory
                                 default-directory))
                            session-id
                            (plist-get stored :title))))))))
@@ -1749,24 +1760,45 @@ same session, or move it to the top if the session is gone."
         (-session-menu-print)))))
 
 ;;;###autoload
-(defun egent-list-sessions (&optional all)
+(defun egent-list-sessions (&optional directory)
   "List the open sessions and the sessions stored by the providers.
-Show the sessions of the providers given by `egent-current-provider'.
-Show the stored sessions of the current project, or of all directories
-if ALL is non-nil, interactively with a prefix argument.  In the list,
-\\<egent-session-menu-mode-map>\\[egent-session-menu-visit] shows a session, resuming it if it is stored."
-  (interactive "P")
-  (let ((directory (unless all
-                     (if-let* ((project (project-current)))
-                         (project-root project)
-                       default-directory)))
-        (current egent-current-provider)
-        (buffer (get-buffer-create "*Egent Sessions*")))
+
+If DIRECTORY is non-nil, list only the sessions in DIRECTORY,
+considering only the providers named by the directory-local value of
+`egent-current-provider'.
+
+If DIRECTORY is nil, list all sessions for `egent-current-provider'.
+
+Interactively, ask for DIRECTORY if a prefix argument is given."
+  (interactive
+   (list (when current-prefix-arg
+           (let ((dir (if-let* ((project (project-current)))
+                          (project-root project)
+                        default-directory)))
+             (read-directory-name "List sessions in: " dir dir t)))))
+  (let* ((directory (and directory
+                         (file-name-as-directory (expand-file-name directory))))
+         (providers (if directory
+                        (let ((default-directory directory))
+                          (with-temp-buffer
+                            (hack-dir-local-variables-non-file-buffer)
+                            egent-current-provider))
+                      egent-current-provider))
+         (buffer (get-buffer-create
+                  (cond
+                   (directory
+                    (format "*Egent Sessions: %s*"
+                            (file-name-nondirectory
+                             (directory-file-name directory))))
+                   (providers
+                    (format "*Egent Sessions: %s*"
+                            (mapconcat #'symbol-name (ensure-list providers) ",")))
+                   (t "*Egent Sessions*")))))
     (with-current-buffer buffer
       (egent-session-menu-mode)
-      (setq egent-current-provider current
-            default-directory (or directory default-directory)
-            -list-directory directory)
+      (setq egent-current-provider providers
+            default-directory (or directory (expand-file-name "~/"))
+            list-buffers-directory directory)
       (-list-stored-sessions)
       (-session-menu-print))
     (pop-to-buffer buffer)))

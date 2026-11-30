@@ -468,7 +468,7 @@ This handles the constructs of `egent--header-line-format', since
     (let ((session-buffer (current-buffer)))
       (egent-list-sessions)
       (unwind-protect
-          (with-current-buffer "*Egent Sessions*"
+          (with-current-buffer "*Egent Sessions: fake*"
             (-wait (lambda () (zerop egent--pending)))
             (goto-char (point-min))
             ;; The open session comes first, being the most recent.
@@ -504,14 +504,14 @@ This handles the constructs of `egent--header-line-format', since
                         (-send "again")))
                     ;; In the list, point follows the resumed session,
                     ;; which is now open and second.
-                    (with-current-buffer "*Egent Sessions*"
+                    (with-current-buffer "*Egent Sessions: fake*"
                       (egent--session-menu-print)
                       (should (equal (tabulated-list-get-id) '(fake . "stored-1")))
                       (should (= (line-number-at-pos) 2))
                       (should (string-match-p "^ idle "
                                               (buffer-substring (pos-bol) (pos-eol))))))
                 (kill-buffer))))
-        (kill-buffer "*Egent Sessions*")))))
+        (kill-buffer "*Egent Sessions: fake*")))))
 
 (ert-deftest egent-session-name ()
   ;; Futur continuations don't see `let' bindings, so set the global
@@ -539,6 +539,81 @@ This handles the constructs of `egent--header-line-format', since
               (kill-buffer buffer))))
       (setq egent-providers saved
             egent--stored-sessions-cache nil))))
+
+(ert-deftest egent-list-sessions-buffer ()
+  ;; The three cases of `egent-list-sessions': everything; everything of
+  ;; the current providers; one directory, with the providers of its
+  ;; dir-locals.
+  (let* ((egent-providers '((a :type acp) (b :type acp) (c :type acp)))
+         (root (file-name-as-directory (make-temp-file "egent-list" t)))
+         (inside (file-name-as-directory (expand-file-name "sub" root)))
+         (outside (file-name-as-directory (make-temp-file "egent-other" t)))
+         (buffers nil))
+    (make-directory inside)
+    (with-temp-file (expand-file-name ".dir-locals.el" root)
+      (prin1 '((nil . ((egent-current-provider . (b c))))) (current-buffer)))
+    (cl-letf (((symbol-function 'egent--list-stored-sessions) #'ignore))
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              ;; Open sessions: one in the directory, one outside, and
+              ;; one of another provider.
+              (dolist (spec `((b ,inside) (b ,outside) (a ,inside)))
+                (pcase-let ((`(,provider ,directory) spec))
+                  (with-current-buffer (generate-new-buffer " *egent-open*")
+                    (push (current-buffer) buffers)
+                    (egent-session-mode)
+                    (setq egent--session
+                          (egent--acp-session-create
+                           :buffer (current-buffer) :provider provider
+                           :directory directory :id (symbol-name provider))))))
+              ;; 1. Everything.
+              (with-temp-buffer
+                (egent-list-sessions)
+                (push (get-buffer "*Egent Sessions*") buffers)
+                (with-current-buffer "*Egent Sessions*"
+                  (should (equal default-directory (expand-file-name "~/")))
+                  (should-not list-buffers-directory)
+                  (should-not egent-current-provider)
+                  (should-not list-buffers-directory)
+                  (should (= (length (egent--session-menu-entries)) 3))))
+              ;; 2. All directories, but only the current providers.
+              (with-temp-buffer
+                (setq egent-current-provider '(b a))
+                (egent-list-sessions)
+                (push (get-buffer "*Egent Sessions: b,a*") buffers)
+                (with-current-buffer "*Egent Sessions: b,a*"
+                  (should (equal default-directory (expand-file-name "~/")))
+                  (should-not list-buffers-directory)
+                  (should (equal egent-current-provider '(b a)))
+                  (should-not list-buffers-directory)
+                  (should (= (length (egent--session-menu-entries)) 3)))
+                (setq egent-current-provider 'a)
+                (egent-list-sessions)
+                (push (get-buffer "*Egent Sessions: a*") buffers)
+                (with-current-buffer "*Egent Sessions: a*"
+                  (should (equal (mapcar #'car (egent--session-menu-entries))
+                                 '((a . "a"))))))
+              ;; 3. A directory, and the providers of its dir-locals,
+              ;; whatever the current buffer says.
+              (with-temp-buffer
+                (setq egent-current-provider 'a)
+                (egent-list-sessions root)
+                (let ((name (format "*Egent Sessions: %s*"
+                                    (file-name-nondirectory
+                                     (directory-file-name root)))))
+                  (push (get-buffer name) buffers)
+                  (with-current-buffer name
+                    (should (equal default-directory root))
+                    (should (equal list-buffers-directory root))
+                    (should (equal egent-current-provider '(b c)))
+                    ;; Only the open session of provider b inside ROOT.
+                    (let ((entries (egent--session-menu-entries)))
+                      (should (= (length entries) 1))
+                      (should (equal (car (car entries)) '(b . "b"))))))))
+          (dolist (dir (list root outside))
+            (delete-directory dir t))
+          (mapc #'kill-buffer (delq nil buffers)))))))
 
 (ert-deftest egent-session-point ()
   ;; Point is at the end of the buffer when a session buffer is created,
