@@ -204,7 +204,7 @@ If ID is an existing item id, update that item."
       ;; The prompt is shown once.
       (should (= 1 (how-many "^t3> hello$" (point-min) (point-max))))
       (should (string-match-p "Thinking" text))
-      (should (string-match-p "Read ✓" text))
+      (should (string-match-p "✓ Read" text))
       (should (string-match-p "^Hello \\*world\\*$" text))
       (should (string-match-p "Fake thread" (-header-line))))
     ;; The mode can't change any more.

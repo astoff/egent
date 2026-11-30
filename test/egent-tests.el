@@ -155,7 +155,7 @@ This handles the constructs of `egent--header-line-format', since
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
       (should (string-match-p "→ Allow" text))
-      (should (string-match-p "Edit file.txt ✓" text))
+      (should (string-match-p "✓ Edit file.txt" text))
       (should (string-match-p "\\[x\\] Edit" text))
       (should (string-match-p "Choice: yes" text)))))
 
@@ -169,7 +169,7 @@ This handles the constructs of `egent--header-line-format', since
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
       (should (string-match-p "→ Reject" text))
-      (should (string-match-p "Edit file.txt ✗" text))
+      (should (string-match-p "✗ Edit file.txt" text))
       (should (string-match-p "Choice: no" text)))))
 
 (ert-deftest egent-permission-cancel ()
@@ -463,6 +463,45 @@ This handles the constructs of `egent--header-line-format', since
               (kill-buffer buffer))))
       (setq egent-providers saved
             egent--stored-sessions-cache nil))))
+
+(ert-deftest egent-collapsed-label ()
+  ;; Collapsed tool calls show their title up to the first line break or
+  ;; `fill-column', expanded ones all of it.
+  (dolist (title (list (concat (make-string 40 ?x) "more")
+                       (concat (make-string 10 ?x) "\nmore")))
+    (with-temp-buffer
+      (egent-session-mode)
+      (setq fill-column 30)
+      (let ((egent-collapse-activity t)
+            (session (egent--acp-session-create :buffer (current-buffer))))
+        (egent--update-tool-call session "c1" :title title :status "completed")
+        (let ((block (gethash '(tool . "c1") egent--blocks)))
+          (should (egent--block-hidden block))
+          (should (string-search title (buffer-string)))
+          (should-not (string-search "more" (-visible-text)))
+          (should (string-search "xxxxxxxxxx" (-visible-text)))
+          (egent--toggle-block block)
+          (should (string-search title (-visible-text))))))))
+
+(ert-deftest egent-block-prefix ()
+  ;; The first line of a block has only a `wrap-prefix', the others also
+  ;; a `line-prefix'.
+  (with-temp-buffer
+    (egent-session-mode)
+    (let ((egent-collapse-activity nil)
+          (session (egent--acp-session-create :buffer (current-buffer))))
+      (egent--update-tool-call session "c1" :title "Run\nscript"
+                               :status "completed" :body "out")
+      (goto-char (point-min))
+      (search-forward "Run")
+      (should (equal (get-text-property (point) 'wrap-prefix) egent--block-prefix))
+      (should-not (get-text-property (pos-bol) 'line-prefix))
+      (dolist (text '("script" "out"))
+        (search-forward text)
+        (should (equal (get-text-property (pos-bol) 'line-prefix)
+                       egent--block-prefix))
+        (should (equal (get-text-property (pos-bol) 'wrap-prefix)
+                       egent--block-prefix))))))
 
 (ert-deftest egent-collapse-activity ()
   (dolist (setting '(nil t butlast))

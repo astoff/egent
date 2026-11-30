@@ -9,6 +9,14 @@
 - Instead of `(zerop (length s))`, use `string-empty-p`.
 - Prefer `pcase` over `cl-case`, `dolist` and variations over simple `cl-loop`.
 - Make sure to byte-compile code being benchmarked.
+- Work on buffer text, not on strings that are later inserted.  Functions that
+  produce buffer content should insert it at point, piece by piece
+  (`-insert-block`, `-insert-label`, ...), rather than build and return a
+  string with `concat`/`propertize`.  Change existing text in place
+  (`put-text-property`, `add-face-text-property`, `move-to-column`, ...)
+  rather than re-rendering it.  Keep separate concerns separate: inserting a
+  block must not know about later display states such as collapsing, which
+  operates only on the text already in the buffer (`-collapse-block`).
 
 We target Emacs 31, where several operations long reached for via
 `cl-lib` out of habit now have a plain, non-`cl-` core equivalent.

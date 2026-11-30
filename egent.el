@@ -353,6 +353,11 @@ Return a futur that completes when the option is set.")
 (defvar-local -blocks nil
   "Hash table of blocks that can be updated, by id.")
 
+(defvar -block-prefix "  "
+  "Indentation of the lines of a block after the first one.
+This is the `line-prefix' of those lines and the `wrap-prefix' of all
+lines of the block.")
+
 (defvar-local -last-block nil
   "The block inserted most recently.")
 
@@ -385,119 +390,120 @@ leaves `font-lock-face' alone.  This lets blocks be rendered with plain
         (setq from to)))
     (remove-text-properties start end '(face nil))))
 
-(defun -header (block label &optional face)
-  "Return the first line of a collapsible BLOCK, showing LABEL.
-LABEL gets FACE, or `egent-activity' by default."
-  (concat
-   (propertize (buttonize (icon-string (if (-block-hidden block)
-                                           'egent-closed
-                                         'egent-open))
-                          #'-toggle-block block)
-               'face 'egent-activity)
-   " "
-   (propertize label
-               'face (or face 'egent-activity)
-               'keymap -header-map)))
+(defun -insert-toggle (block)
+  "Insert the button that collapses or expands BLOCK, and a space."
+  (insert (propertize (buttonize (icon-string 'egent-open) #'-toggle-block block)
+                      'face 'egent-activity)
+          " "))
 
-(defun -body-properties (block)
-  "Return the text properties of the details of BLOCK."
-  `(line-prefix "    " wrap-prefix "    "
-    ,@(when (-block-hidden block) '(invisible egent-hidden))))
+(defun -insert-label (label &optional face)
+  "Insert LABEL, the rest of the first line of a collapsible block.
+LABEL gets FACE, or `egent-activity' by default, under its own faces."
+  (let ((start (point)))
+    (insert (propertize label 'keymap -header-map))
+    (add-face-text-property start (point) (or face 'egent-activity) t)))
 
-(defun -body (block text &optional face)
-  "Return the details of BLOCK, TEXT, to follow its header.
+(defun -insert-body (text &optional face)
+  "Insert TEXT as the details of a block, after its first line.
 If FACE is non-nil, apply it to TEXT."
-  (if (string-empty-p text)
-      ""
-    (let ((string (concat "\n" text)))
+  (unless (string-empty-p text)
+    (let ((start (point)))
+      (insert "\n" text)
       (when face
-        (setq string (propertize string 'face face)))
-      (add-text-properties 0 (length string) (-body-properties block) string)
-      string)))
+        (put-text-property start (point) 'face face)))))
+
+(defun -indent-block-text (start end)
+  "Indent the text of a block between START and END with `egent--block-prefix'.
+START is the start of the first line of the block, whose continuation
+lines get the prefix.  All other lines get it too."
+  (put-text-property start end 'wrap-prefix -block-prefix)
+  (save-excursion
+    (goto-char start)
+    (when (search-forward "\n" end t)
+      (put-text-property (point) end 'line-prefix -block-prefix))))
 
 (defun -status-string (status)
-  "Return a short indicator for the tool call STATUS.
-The trailing zero-width space gives the ellipsis of a collapsed block,
-which takes the face of the preceding character, the face
-`egent-activity'."
-  (if-let* ((icon (pcase status
-                    ("completed" 'egent-status-completed)
-                    ("failed" 'egent-status-failed)
-                    ((or "pending" "in_progress") 'egent-status-in-progress))))
-      (concat " " (icon-string icon)
-              (propertize "\N{ZERO WIDTH SPACE}" 'face 'egent-activity))
-    ""))
+  "Return a short indicator for the tool call STATUS, followed by a space.
+Return nil if STATUS is nil or unknown."
+  (when-let* ((icon (pcase status
+                      ("completed" 'egent-status-completed)
+                      ("failed" 'egent-status-failed)
+                      ((or "pending" "in_progress") 'egent-status-in-progress))))
+    (concat (icon-string icon) " ")))
 
-(defun -render (block)
-  "Return the string displaying BLOCK."
-  (let ((data (-block-data block)))
+(defun -insert-block (block)
+  "Insert the text displaying BLOCK at point."
+  (let ((data (-block-data block))
+        (start (point)))
     (pcase (-block-type block)
       ('message
-       (if (-block-streaming block)
-           (plist-get data :text)
-         (or (plist-get data :rendered)
-             (let ((rendered (-render-markdown
-                              (string-trim (plist-get data :text)))))
-               (setf (plist-get (-block-data block) :rendered) rendered)
-               rendered))))
+       (insert
+        (if (-block-streaming block)
+            (plist-get data :text)
+          (or (plist-get data :rendered)
+              (let ((rendered (-render-markdown
+                               (string-trim (plist-get data :text)))))
+                (setf (plist-get (-block-data block) :rendered) rendered)
+                rendered)))))
       ('thought
-       (concat (-header block "Thinking")
-               (-body block (plist-get data :text) 'egent-thought)))
+       (-insert-toggle block)
+       (-insert-label "Thinking")
+       (-insert-body (plist-get data :text) 'egent-thought))
       ('user
-       (concat (propertize -prompt 'egent-prompt t)
+       (insert (propertize -prompt 'egent-prompt t)
                (propertize (string-trim-right (plist-get data :text))
                            'face 'comint-highlight-input)))
       ('tool
        (let ((title (plist-get data :title)))
-         (concat (-header block
-                          (if (or (null title) (string-empty-p title))
-                              (or (plist-get data :kind) "Tool call")
-                            title))
-                 (-status-string (plist-get data :status))
-                 (-body block (or (plist-get data :body) "")))))
+         (-insert-toggle block)
+         (when-let* ((status (-status-string (plist-get data :status))))
+           (insert status))
+         (-insert-label (if (or (null title) (string-empty-p title))
+                            (or (plist-get data :kind) "Tool call")
+                          title))
+         (-insert-body (or (plist-get data :body) ""))))
       ('plan
-       (concat
-        (-header block "Plan")
-        (-body block
-               (mapconcat
-                (lambda (entry)
-                  (concat (pcase (plist-get entry :status)
-                            ("completed" "[x] ")
-                            ("in_progress" "[-] ")
-                            (_ "[ ] "))
-                          (plist-get entry :content)))
-                (plist-get data :entries)
-                "\n")
-               'egent-activity)))
+       (-insert-toggle block)
+       (-insert-label "Plan")
+       (-insert-body (mapconcat
+                      (lambda (entry)
+                        (concat (pcase (plist-get entry :status)
+                                  ("completed" "[x] ")
+                                  ("in_progress" "[-] ")
+                                  (_ "[ ] "))
+                                (plist-get entry :content)))
+                      (plist-get data :entries)
+                      "\n")
+                     'egent-activity))
       ('permission
-       (concat
-        (propertize (concat "Permission requested: " (plist-get data :title))
-                    'face 'egent-permission)
-        "\n"
-        (if-let* ((choice (plist-get data :choice)))
-            (propertize (concat "    → " choice) 'face 'egent-activity)
-          (concat
-           "    "
-           (mapconcat (lambda (option)
-                        (buttonize (concat "[" (plist-get option :name) "]")
-                                   #'-permission-button
-                                   (cons block (plist-get option :id))
-                                   (format "Answer “%s”" (plist-get option :name))))
-                      (plist-get data :options)
-                      " ")
-           (propertize (substitute-command-keys
-                        "  (or \\<egent-session-mode-map>\\[egent-answer])")
-                       'face 'egent-activity)))))
+       (insert (propertize (concat "Permission requested: " (plist-get data :title))
+                           'face 'egent-permission)
+               "\n")
+       (if-let* ((choice (plist-get data :choice)))
+           (insert (propertize (concat "→ " choice) 'face 'egent-activity))
+         (insert (mapconcat (lambda (option)
+                              (buttonize (concat "[" (plist-get option :name) "]")
+                                         #'-permission-button
+                                         (cons block (plist-get option :id))
+                                         (format "Answer “%s”" (plist-get option :name))))
+                            (plist-get data :options)
+                            " ")
+                 (propertize (substitute-command-keys
+                              "  (or \\<egent-session-mode-map>\\[egent-answer])")
+                             'face 'egent-activity))))
       ('notice
-       (propertize (plist-get data :text)
-                   'face (or (plist-get data :face) 'egent-notice))))))
+       (insert (propertize (plist-get data :text)
+                           'face (or (plist-get data :face) 'egent-notice)))))
+    (when (memq (-block-type block) '(thought tool plan permission))
+      (-indent-block-text start (point)))
+    (-add-block-properties block start (point))))
 
-(defun -propertize-block (block string)
-  "Add the text properties common to all of BLOCK to STRING and return it."
-  (add-text-properties 0 (length string)
-                       `(field output egent-block ,block)
-                       string)
-  string)
+(defun -add-block-properties (block start end)
+  "Add the text properties of BLOCK to the text between START and END.
+These are the properties common to all of the block, and `face' turned
+into `font-lock-face' (see `egent--freeze-faces')."
+  (add-text-properties start end `(field output egent-block ,block))
+  (-freeze-faces start end))
 
 (defun -finalize-last-block ()
   "Mark the last block as complete, rendering it again if needed."
@@ -507,7 +513,7 @@ which takes the face of the preceding character, the face
     (when (memq (-block-type block) '(message user))
       (-redisplay-block block))))
 
-(defun -insert-block (type data &optional id hidden streaming)
+(defun -add-block (type data &optional id hidden streaming)
   "Insert a new block of TYPE with DATA before the prompt and return it.
 ID, HIDDEN and STREAMING are the initial values of these slots."
   (-finalize-last-block)
@@ -521,11 +527,11 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
     (save-excursion
       (goto-char -output)
       (let ((start (point)))
-        (insert (-propertize-block block (-render block)))
-        (-freeze-faces start (point))
+        (-insert-block block)
         (setf (-block-start block) (copy-marker start)
               (-block-end block) (point-marker))
         (insert (propertize "\n\n" 'field 'output))))
+    (-collapse-block block)
     (when id (puthash id block -blocks))
     (when (and (memq type '(thought tool)) (not hidden))
       (setq -latest-activity block))
@@ -534,15 +540,14 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
 (defun -redisplay-block (block)
   "Render BLOCK again, replacing its old contents."
   (let ((inhibit-read-only t)
-        (string (-propertize-block block (-render block)))
         (start (-block-start block))
         (end (-block-end block)))
     (save-excursion
       (goto-char start)
       (delete-region start end)
-      (insert string)
-      (-freeze-faces start (point))
-      (set-marker end (point)))))
+      (-insert-block block)
+      (set-marker end (point))))
+  (-collapse-block block))
 
 (defun -append-to-block (block string)
   "Insert STRING at the end of BLOCK."
@@ -550,15 +555,48 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
         (end (-block-end block)))
     (save-excursion
       (goto-char end)
-      (insert (-propertize-block block string))
-      (-freeze-faces end (point))
+      (insert string)
+      (-add-block-properties block end (point))
+      (when (-block-hidden block)
+        (put-text-property end (point) 'invisible 'egent-hidden))
       (set-marker end (point)))))
+
+(defun -collapse-block (block)
+  "Show BLOCK in the buffer collapsed or expanded, according to its state.
+A collapsed block shows its first line up to the first line break or to
+`fill-column', whichever comes first.  Do nothing for blocks that can't
+be collapsed, which have no toggle button at their start."
+  (let ((inhibit-read-only t)
+        (start (-block-start block))
+        (end (-block-end block)))
+    (when (get-text-property start 'button)
+      (save-excursion
+        ;; Swap the icon of the toggle button, keeping the properties
+        ;; of the button but not the display of the old icon.
+        (let ((button-end (next-single-property-change start 'button nil end))
+              (props (text-properties-at start))
+              (icon (copy-sequence (icon-string (if (-block-hidden block)
+                                                    'egent-closed
+                                                  'egent-open)))))
+          (remove-text-properties 0 (length icon) '(face nil) icon)
+          (while props
+            (unless (eq (car props) 'display)
+              (put-text-property 0 (length icon) (car props) (cadr props) icon))
+            (setq props (cddr props)))
+          (goto-char start)
+          (insert icon)
+          (delete-region (point) (+ (point) (- button-end start))))
+        (remove-list-of-text-properties start end '(invisible))
+        (when (-block-hidden block)
+          (goto-char start)
+          (move-to-column fill-column)
+          (put-text-property (point) end 'invisible 'egent-hidden))))))
 
 (defun -set-block-hidden (block hidden)
   "Collapse BLOCK if HIDDEN, else expand it."
   (unless (eq (not hidden) (not (-block-hidden block)))
     (setf (-block-hidden block) hidden)
-    (-redisplay-block block)))
+    (-collapse-block block)))
 
 (defun -toggle-block (block)
   "Collapse BLOCK if it is expanded, and vice versa."
@@ -650,7 +688,7 @@ Also update the session lists."
 (defun -notice (session text &optional face)
   "Show TEXT as a notice in SESSION's buffer, with FACE if non-nil."
   (-with-session session
-    (-insert-block 'notice (list :text text :face face))
+    (-add-block 'notice (list :text text :face face))
     nil))
 
 (defun -insert-chunk (session type text)
@@ -663,10 +701,10 @@ session).  Consecutive chunks of the same type are joined."
       (unless (and block
                    (eq (-block-type block) type)
                    (-block-streaming block))
-        (setq block (-insert-block type (list :text "") nil
-                                   (and (eq type 'thought)
-                                        (eq egent-collapse-activity t))
-                                   t)))
+        (setq block (-add-block type (list :text "") nil
+                                (and (eq type 'thought)
+                                     (eq egent-collapse-activity t))
+                                t)))
       (let ((old (plist-get (-block-data block) :text)))
         (setf (plist-get (-block-data block) :text) (concat old text))
         (-append-to-block
@@ -677,7 +715,9 @@ session).  Consecutive chunks of the same type are joined."
                                          text)
                                        'face 'egent-thought)))
                (add-text-properties 0 (length string)
-                                    (-body-properties block) string)
+                                    `(line-prefix ,-block-prefix
+                                      wrap-prefix ,-block-prefix)
+                                    string)
                string)
            text))))
     nil))
@@ -690,10 +730,10 @@ TEXT the text so far.  FINAL non-nil means the message is complete."
   (-with-session session
     (let ((block (gethash (cons type id) -blocks)))
       (if (not block)
-          (-insert-block type (list :text text) (cons type id)
-                         (and (eq type 'thought)
-                              (eq egent-collapse-activity t))
-                         (not final))
+          (-add-block type (list :text text) (cons type id)
+                      (and (eq type 'thought)
+                           (eq egent-collapse-activity t))
+                      (not final))
         (let ((data (-block-data block)))
           (unless (and (equal text (plist-get data :text))
                        (eq (not final) (-block-streaming block)))
@@ -734,8 +774,8 @@ reverted."
           (progn
             (setf (-block-data block) (-plist-merge (-block-data block) props))
             (-redisplay-block block))
-        (setq block (-insert-block 'tool (-plist-merge nil props) (cons 'tool id)
-                                   (eq egent-collapse-activity t))))
+        (setq block (-add-block 'tool (-plist-merge nil props) (cons 'tool id)
+                                (eq egent-collapse-activity t))))
       (let ((data (-block-data block)))
         (when (and (equal (plist-get data :status) "completed")
                    (not (equal old-status "completed")))
@@ -750,7 +790,7 @@ Each entry is a plist with keys :content and :status, as in ACP."
         (progn
           (setf (plist-get (-block-data block) :entries) entries)
           (-redisplay-block block))
-      (-insert-block 'plan (list :entries entries) 'plan))
+      (-add-block 'plan (list :entries entries) 'plan))
     nil))
 
 (defun -request-permission (session title options &optional tool-call-id)
@@ -766,10 +806,10 @@ was cancelled."
        (when-let* ((tool (and tool-call-id
                               (gethash (cons 'tool tool-call-id) -blocks))))
          (-set-block-hidden tool nil))
-       (let ((block (-insert-block 'permission
-                                   (list :title title :options options
-                                         :futur futur)
-                                   (cons 'permission (incf -permission-count)))))
+       (let ((block (-add-block 'permission
+                                (list :title title :options options
+                                      :futur futur)
+                                (cons 'permission (incf -permission-count)))))
          (setq -permissions (append -permissions (list block)))
          (force-mode-line-update)
          (unless (get-buffer-window (current-buffer) 'visible)
