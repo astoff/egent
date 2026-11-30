@@ -35,11 +35,11 @@
 ;;   pi-acp, codex-acp or gemini.
 ;; - `egent-t3' drives threads of a T3 Code server.
 ;;
-;; Entry points: `egent' starts or shows a session,
-;; `egent-send-region' sends text to it from another buffer and
+;; Entry points: `egent-session' starts a session,
+;; `egent-pop-to-session' shows the session of the current project and
 ;; `egent-list-sessions' lists the sessions.
 ;;
-;; Writing a backend: define a struct including `egent-session', an
+;; Writing a backend: define a struct including `egent--session', an
 ;; autoloaded method of `egent--make-session' for the backend symbol
 ;; that requires the backend's file, and methods of the generic
 ;; functions in the "Backend protocol" section below.  Backends report
@@ -53,7 +53,6 @@
 (require 'format-spec)
 (require 'futur)
 (require 'icons)
-(require 'iso8601)
 (require 'project)
 (require 'subr-x)
 (require 'tabulated-list)
@@ -66,7 +65,7 @@
   :prefix "egent-")
 
 (defcustom egent-providers nil
-  "Providers of coding agents known to `egent'.
+  "Providers of coding agents known to Egent.
 Each element has the form (NAME . PLIST), where NAME is a symbol.
 PLIST can contain the following keys:
 
@@ -93,10 +92,11 @@ The customization interface offers ready-made PLISTs for some agents."
 (defcustom egent-current-provider nil
   "Name of the provider to use, or a list of names, or nil for all.
 The names are keys of `egent-providers'.  Commands that work with one
-provider, such as `egent', use the first one; commands that work with
-several, such as `egent-list-sessions', use all of them.  This can be
-set as a file or directory local variable.  Buffers created by Egent
-inherit the value of the buffer they are created from."
+provider, such as `egent-session', use the first one; commands that
+work with several, such as `egent-list-sessions', use all of them.
+This can be set as a file or directory local variable.  Buffers
+created by Egent inherit the value of the buffer they are created
+from."
   :type '(choice (const :tag "All providers" nil)
                  (symbol :tag "Provider")
                  (repeat :tag "Providers" symbol))
@@ -110,9 +110,9 @@ inherit the value of the buffer they are created from."
 This is a string passed to `format-spec', where %p stands for the
 provider name, %d for the base name of the session directory and %t
 for the session title, or \"(untitled)\" if there is none.  It can
-also be a function, called with the `format-spec' alist as its only
-argument, that returns the name.  Session buffers are renamed when
-their title changes."
+also be a function, called with the session, an `egent--session'
+object, as its only argument, that returns the name.  Session buffers
+are renamed when their title changes."
   :type '(choice string function))
 
 (defcustom egent-prompt-format (propertize "%p> " 'face 'comint-highlight-prompt)
@@ -157,12 +157,6 @@ else show the text as is."
 (defface egent-permission '((t :inherit warning))
   "Face for permission requests.")
 
-(defface egent-status-completed '((t :inherit success))
-  "Face for the status of completed tool calls.")
-
-(defface egent-status-failed '((t :inherit error))
-  "Face for the status of failed tool calls.")
-
 (define-icon egent-open nil
   '((image "outline-open.svg" "outline-open.pbm" :height (0.8 . em))
     (symbol "▼")
@@ -180,31 +174,22 @@ else show the text as is."
   :help-echo "Show details")
 
 (define-icon egent-status-completed nil
-  '((symbol "✓" :face egent-status-completed)
-    (text "[done]" :face egent-status-completed))
+  '((symbol "✓" :face success)
+    (text "[done]" :face success))
   "Icon of a completed tool call in session buffers."
   :version "0.1")
 
 (define-icon egent-status-failed nil
-  '((symbol "✗" :face egent-status-failed)
-    (text "[failed]" :face egent-status-failed))
+  '((symbol "✗" :face error)
+    (text "[failed]" :face error))
   "Icon of a failed tool call in session buffers."
   :version "0.1")
 
-(define-icon egent-status-running nil
-  '((symbol "⏳" :face egent-activity)
-    (text "[pending]" :face egent-activity))
+(define-icon egent-status-in-progress nil
+  '((symbol "⏳" :face warning)
+    (text "[running]" :face warning))
   "Icon of a pending or running tool call in session buffers."
   :version "0.1")
-
-(define-error 'egent-error "Egent error")
-
-(defun -error-message (err)
-  "Return the message of the error ERR.
-Errors of type `egent-error' carry just a message."
-  (if (and (eq (car-safe err) 'egent-error) (stringp (cadr err)))
-      (cadr err)
-    (error-message-string err)))
 
 (defvar egent-log-buffer nil
   "Name of a buffer where backends log their traffic, or nil for no logging.")
@@ -222,10 +207,9 @@ The message is formed by calling `format' with FORMAT-STRING and ARGS."
 
 ;;; Sessions
 
-(cl-defstruct (egent-session
+(cl-defstruct (-session
                (:constructor nil)
-               (:copier nil)
-               (:conc-name -session-))
+               (:copier nil))
   "Base structure of sessions, to be included by backends."
   (provider nil :documentation "Name of the provider, a key of `egent-providers'.")
   (config nil :documentation "The provider's plist from `egent-providers'.")
@@ -271,10 +255,14 @@ If FUNCTION signals an error, return a failed futur instead."
       (apply function args)
     (error (futur-failed err))))
 
-(defun -run (session futur what &optional on-error)
-  "Report failures of FUTUR in the buffer of SESSION.
-WHAT describes the operation, for the error message.  If ON-ERROR is
-non-nil, call it with the error after reporting it.  Return nil."
+(defun -report-failure (session futur what &optional on-error)
+  "Show a notice in the buffer of SESSION if FUTUR fails.
+This is for futurs whose value is not needed, but whose failure the
+user should learn about.  The notice reads \"WHAT failed: MESSAGE\",
+so WHAT describes the operation, for example \"Setting the option\".
+If ON-ERROR is non-nil, call it with the error object after showing
+the notice, for example to clean up.  Return nil right away, without
+waiting for FUTUR."
   (ignore
    (futur-bind futur
                #'ignore
@@ -282,7 +270,7 @@ non-nil, call it with the error after reporting it.  Return nil."
                  (-with-session session
                    (-notice session
                             (format "%s failed: %s" what
-                                    (-error-message err))
+                                    (error-message-string err))
                             'egent-error)
                    (when on-error (funcall on-error err)))
                  nil))))
@@ -291,49 +279,48 @@ non-nil, call it with the error after reporting it.  Return nil."
 
 (cl-defgeneric -make-session (backend &rest args)
   "Return a new session object for BACKEND, a symbol.
-ARGS are keyword arguments to initialize the slots of `egent-session'.
+ARGS are keyword arguments to initialize the slots of `egent--session'.
 Backends should autoload their method and require their own file in it,
 so that starting a session loads the backend.")
 
-(cl-defgeneric -start (session)
+(cl-defgeneric -session-start (session)
   "Start SESSION, that is, launch the agent and create a session.
 If the id of SESSION is non-nil, resume the stored session with that
 id, showing its history.  Return a futur that completes when the
 session is ready for prompts.")
 
-(cl-defgeneric -list-sessions (backend provider directory)
-  "List the stored sessions of PROVIDER, whose backend is BACKEND.
-PROVIDER is a key of `egent-providers'.  If DIRECTORY is non-nil, list
-only the sessions in that directory or, if the backend has a notion of
-projects, the project containing it.  Return a futur of a list of
-plists with keys :id, :title, :directory and :updated (an ISO 8601
-time string), where only :id is mandatory."
-  (ignore backend provider directory)
-  (futur-done nil))
+(cl-defgeneric -session-list (session directory)
+  "List the sessions stored by the provider of SESSION.
+SESSION is a session that was not started, and serves only to find the
+backend and provider.  If DIRECTORY is non-nil, list only the sessions
+in that directory or, if the backend has a notion of projects, the
+project containing it.  Return a futur of a list of plists with keys
+:id, :title, :directory and :updated (an ISO 8601 time string), where
+only :id is mandatory.")
 
-(cl-defgeneric -prompt (session text)
+(cl-defgeneric -session-prompt (session text)
   "Send the prompt TEXT, a string, to SESSION, starting a prompt turn.
 Return a futur that completes when the turn ends, with the stop reason
 as value, a string such as \"end_turn\" or \"cancelled\".")
 
-(cl-defgeneric -cancel (session)
+(cl-defgeneric -session-cancel (session)
   "Ask the agent of SESSION to cancel the current prompt turn.
-The futur returned by `egent--prompt' should then complete with
+The futur returned by `egent--session-prompt' should then complete with
 the stop reason \"cancelled\".")
 
-(cl-defgeneric -set-mode (session mode-id)
+(cl-defgeneric -session-set-mode (session mode-id)
   "Switch SESSION to the mode with MODE-ID.
 Return a futur that completes when the mode is set.")
 
-(cl-defgeneric -set-option (session option-id value)
+(cl-defgeneric -session-set-option (session option-id value)
   "Set the config option of SESSION with OPTION-ID to VALUE.
 Return a futur that completes when the option is set.")
 
-(cl-defgeneric -shutdown (session)
+(cl-defgeneric -session-close (session)
   "Terminate SESSION and release its resources."
   (ignore session))
 
-(cl-defgeneric -live-p (session)
+(cl-defgeneric -session-live-p (session)
   "Return non-nil if SESSION can still take prompts."
   (not (eq (-session-status session) 'dead)))
 
@@ -436,7 +423,7 @@ which takes the face of the preceding character, the face
   (if-let* ((icon (pcase status
                     ("completed" 'egent-status-completed)
                     ("failed" 'egent-status-failed)
-                    ((or "pending" "in_progress") 'egent-status-running))))
+                    ((or "pending" "in_progress") 'egent-status-in-progress))))
       (concat " " (icon-string icon)
               (propertize "\N{ZERO WIDTH SPACE}" 'face 'egent-activity))
     ""))
@@ -499,7 +486,7 @@ which takes the face of the preceding character, the face
                       (plist-get data :options)
                       " ")
            (propertize (substitute-command-keys
-                        "  (or \\<egent-mode-map>\\[egent-answer])")
+                        "  (or \\<egent-session-mode-map>\\[egent-answer])")
                        'face 'egent-activity)))))
       ('notice
        (propertize (plist-get data :text)
@@ -579,7 +566,7 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
 
 (defun egent-toggle-block ()
   "Collapse or expand the block at point."
-  (interactive nil egent-mode)
+  (interactive nil egent-session-mode)
   (let ((block (get-text-property (point) 'egent-block)))
     (unless (and block (memq (-block-type block) '(thought tool plan)))
       (user-error "Nothing to toggle here"))
@@ -658,7 +645,7 @@ TEXT unchanged if there is no renderer or it fails."
   "Update the mode line and header line of SESSION's buffer.
 Also update the session lists."
   (-with-session session (force-mode-line-update))
-  (-refresh-session-lists))
+  (-refresh-session-menus))
 
 (defun -notice (session text &optional face)
   "Show TEXT as a notice in SESSION's buffer, with FACE if non-nil."
@@ -822,7 +809,7 @@ OPTION-ID nil means the request was cancelled."
   "Update the information about SESSION.
 PROPS is a plist whose keys are among :title, :modes, :mode,
 :options, :commands and :usage, with values as described in the
-slots of `egent-session'.  Only the given properties change."
+slots of `egent--session'.  Only the given properties change."
   (while props
     (let ((value (cadr props)))
       (pcase (car props)
@@ -849,31 +836,9 @@ slots of `egent-session'.  Only the given properties change."
 
 ;;; Prompt turns
 
-(defun -start-session (session)
-  "Start SESSION and send the prompts queued in the meantime."
-  (setf (-session-status session) 'starting)
-  (-refresh session)
-  (let ((resuming (-session-id session)))
-    (-run session
-          (futur-bind (-futur-call #'-start session)
-                      (lambda (_)
-                        (unless (eq (-session-status session) 'dead)
-                          (setf (-session-status session) 'ready)
-                          (-notice session (if resuming
-                                               "Session resumed."
-                                             "Session started."))
-                          (-refresh session)
-                          (-next-prompt session))
-                        nil))
-          "Starting the session"
-          (lambda (_)
-            (setf (-session-status session) 'dead)
-            (-shutdown session)
-            (-refresh session)))))
-
 (defun -submit (session text)
   "Send the prompt TEXT to SESSION, or queue it if the agent is busy."
-  (unless (-live-p session)
+  (unless (-session-live-p session)
     (user-error "The session has terminated"))
   (setf (-session-queue session)
         (append (-session-queue session) (list text)))
@@ -885,26 +850,28 @@ slots of `egent-session'.  Only the given properties change."
              (-session-queue session))
     (let ((text (pop (-session-queue session))))
       (setf (-session-status session) 'busy
-            (-session-updated session) (current-time))
+            (-session-updated session) (let ((current-time-list nil))
+                                         (current-time)))
       (-refresh session)
-      (let ((turn (-futur-call #'-prompt session text)))
+      (let ((turn (-futur-call #'-session-prompt session text)))
         (setf (-session-turn session) turn)
-        (-run session
-              (futur-bind turn
-                          (lambda (reason)
-                            (-end-turn session turn reason)
-                            nil)
-                          (lambda (err)
-                            (-end-turn session turn nil err)
-                            nil))
-              "Ending the prompt turn")))))
+        (-report-failure session
+                         (futur-bind turn
+                                     (lambda (reason)
+                                       (-end-turn session turn reason)
+                                       nil)
+                                     (lambda (err)
+                                       (-end-turn session turn nil err)
+                                       nil))
+                         "Ending the prompt turn")))))
 
 (defun -end-turn (session turn reason &optional err)
   "Clean up after the prompt TURN of SESSION ended.
 REASON is the stop reason, or nil if the turn failed with ERR."
   (when (eq turn (-session-turn session))
     (setf (-session-turn session) nil
-          (-session-updated session) (current-time))
+          (-session-updated session) (let ((current-time-list nil))
+                                       (current-time)))
     (when (eq (-session-status session) 'busy)
       (setf (-session-status session) 'ready))
     (unwind-protect
@@ -914,7 +881,7 @@ REASON is the stop reason, or nil if the turn failed with ERR."
           (remhash 'plan -blocks)
           (cond
            (err (-notice session (format "Prompt turn failed: %s"
-                                         (-error-message err))
+                                         (error-message-string err))
                          'egent-error))
            ((equal reason "end_turn"))
            ((equal reason "cancelled") (-notice session "Cancelled."))
@@ -956,8 +923,7 @@ non-nil, return at most that many lines."
 Signal an error if the visiting buffer has unsaved changes."
   (let ((buffer (find-buffer-visiting file)))
     (when (and buffer (buffer-modified-p buffer))
-      (signal 'egent-error
-              (list (format "%s has unsaved changes in Emacs" file))))
+      (error "%s has unsaved changes in Emacs" file))
     (make-directory (file-name-directory (expand-file-name file)) t)
     (let ((coding-system-for-write 'utf-8))
       (write-region content nil file nil 'silent))
@@ -978,9 +944,7 @@ Signal an error if the visiting buffer has unsaved changes."
 
 (defun -update-prompt ()
   "Compute the prompt of the current buffer and replace the current one."
-  (setq -prompt (-expand egent-prompt-format (-format-spec -session)))
-  (setq-local comint-prompt-regexp (concat "^" (regexp-quote -prompt))
-              paragraph-start comint-prompt-regexp)
+  (setq -prompt (if -session (-expand egent-prompt-format -session) ""))
   (when-let* ((proc (get-buffer-process (current-buffer)))
               (start (marker-position -output)))
     (let ((inhibit-read-only t))
@@ -1008,7 +972,7 @@ right before the prompt."
 
 (defun -send-input (_proc input)
   "Send INPUT, typed at the prompt, to the current session.
-This is the `comint-input-sender' of `egent-mode'."
+This is the `comint-input-sender' of `egent-session-mode'."
   (let ((inhibit-read-only t))
     ;; Comint has inserted a newline after the input; make that a
     ;; blank line before the new prompt.
@@ -1072,49 +1036,49 @@ This is a member of `completion-at-point-functions'."
     (or (cdr (assoc value (plist-get option :choices)))
         (format "%s" value))))
 
-(defun -format-tokens (n)
-  "Format the token count N briefly."
-  (cond ((>= n 1000000) (format "%sM" (/ (round n 100000) 10.0)))
-        ((>= n 1000) (format "%sk" (round n 1000)))
-        (t (format "%s" n))))
+(defun -header-item (string)
+  "Return STRING as an item of the header line, after a separator.
+Return nil if STRING is nil."
+  (when string
+    (concat " · " (string-replace "%" "%%" string))))
 
-(defun -header-line ()
-  "Return the header line of a session buffer."
-  (when-let* ((session -session))
-    (let* ((mode (-session-mode session))
-           (model (-option session "model"))
-           (usage (-session-usage session))
-           (used (plist-get usage :used))
-           (size (plist-get usage :size))
-           (cost (plist-get usage :cost)))
-      (string-join
-       (delq nil
-             (list
-              (propertize (symbol-name (-session-provider session)) 'face 'bold)
-              (-session-title session)
-              (when mode
-                (concat "mode: " (or (cadr (assoc mode (-session-modes session)))
-                                     mode)))
-              (when model (concat "model: " (-option-value-name model)))
+(defvar -header-line-format
+  '(-session
+    ((:propertize (:eval (symbol-name (-session-provider -session)))
+                  face bold)
+     (:eval (-header-item (-session-title -session)))
+     (:eval (when-let* ((mode (-session-mode -session)))
+              (-header-item
+               (concat "mode: " (or (cadr (assoc mode (-session-modes -session)))
+                                    mode)))))
+     (:eval (when-let* ((model (-option -session "model")))
+              (-header-item (concat "model: " (-option-value-name model)))))
+     (:eval (let* ((usage (-session-usage -session))
+                   (used (plist-get usage :used))
+                   (size (plist-get usage :size)))
               (when (and used size)
-                (format "context: %s/%s" (-format-tokens used) (-format-tokens size)))
-              (when cost
-                (format "cost: %.2f %s" (car cost) (cdr cost)))))
-       " · "))))
+                (-header-item
+                 (format "context: %s/%s"
+                         (file-size-human-readable used 'si)
+                         (file-size-human-readable size 'si))))))
+     (:eval (when-let* ((cost (plist-get (-session-usage -session) :cost)))
+              (-header-item (format "cost: %.2f %s" (car cost) (cdr cost)))))))
+  "Header line of session buffers, a mode line construct.")
+(put '-header-line-format 'risky-local-variable t)
 
-(defvar-keymap egent-mode-map
-  :doc "Keymap for `egent-mode'."
+(defvar-keymap egent-session-mode-map
+  :doc "Keymap for `egent-session-mode'."
   "S-<return>" #'newline
   "C-c C-c" #'egent-cancel
   "C-c C-a" #'egent-answer
   "C-c C-s" #'egent-set-option
   "C-c C-k" #'egent-quit)
 
-(define-derived-mode egent-mode comint-mode "Egent"
+(define-derived-mode egent-session-mode comint-mode "Egent"
   "Major mode for conversing with a coding agent.
-Type a prompt after the prompt string and press \\<egent-mode-map>\\[comint-send-input] to send it.
+Type a prompt after the prompt string and press \\<egent-session-mode-map>\\[comint-send-input] to send it.
 Prompts sent while the agent is working are queued.
-\\{egent-mode-map}"
+\\{egent-session-mode-map}"
   :interactive nil
   (setq-local comint-use-prompt-regexp nil
               comint-prompt-read-only t
@@ -1124,7 +1088,7 @@ Prompts sent while the agent is working are queued.
               comint-input-ring-size 200
               comint-input-ignoredups t
               mode-line-process '(:eval (-mode-line-process))
-              header-line-format '(:eval (-header-line)))
+              header-line-format '-header-line-format)
   (setq -output (point-min-marker)
         -blocks (make-hash-table :test #'equal)
         -last-block nil
@@ -1149,8 +1113,8 @@ Prompts sent while the agent is working are queued.
   (when -session
     (-cancel-permissions)
     (setf (-session-status -session) 'dead)
-    (-shutdown -session)
-    (run-at-time 0 nil #'-refresh-session-lists)))
+    (-session-close -session)
+    (run-at-time 0 nil #'-refresh-session-menus)))
 
 ;;; Commands
 
@@ -1182,12 +1146,6 @@ one of all `egent-providers' instead."
                                        egent-providers)
                                nil t nil nil default)))))
 
-(defun -project-directory ()
-  "Return the current project's root, or `default-directory'."
-  (if-let* ((project (project-current)))
-      (project-root project)
-    default-directory))
-
 (defun -session-buffers (&optional providers directory)
   "Return the live session buffers, most recently used first.
 If PROVIDERS, a list of provider names, or DIRECTORY are non-nil, return
@@ -1195,91 +1153,161 @@ only those of these providers or whose directory contains DIRECTORY."
   (seq-filter
    (lambda (buffer)
      (when-let* ((session (buffer-local-value '-session buffer)))
-       (and (-live-p session)
+       (and (-session-live-p session)
             (or (not providers) (memq (-session-provider session) providers))
             (or (not directory)
                 (file-in-directory-p directory (-session-directory session))))))
    (buffer-list)))
 
-;;;###autoload
-(defun egent (provider directory &optional new)
-  "Show a session with PROVIDER working in DIRECTORY, starting one if needed.
-Interactively, use the provider given by `egent-current-provider' and
-the current project's root as DIRECTORY.  With a prefix argument, ask
-for the provider.  With two prefix arguments, or if NEW is non-nil,
-always start a new session; interactively, also ask for the directory."
-  (interactive
-   (let ((new (>= (prefix-numeric-value current-prefix-arg) 16)))
-     (list (-provider current-prefix-arg)
-           (if new
-               (read-directory-name "Directory: " (-project-directory) nil t)
-             (-project-directory))
-           new)))
-  (let* ((directory (file-name-as-directory (expand-file-name directory)))
-         (existing (and (not new)
-                        (seq-find (lambda (buffer)
-                                    (equal (-session-directory
-                                            (buffer-local-value '-session buffer))
-                                           directory))
-                                  (-session-buffers (list provider) directory)))))
-    (pop-to-buffer (or existing (-new-session provider directory)))))
-
-(defun -new-session (provider directory &optional id title)
-  "Start a session with PROVIDER in DIRECTORY and return its buffer.
-If ID is non-nil, resume the stored session with that id; TITLE is its
-title, if known.  The new buffer inherits `egent-current-provider'."
+(defun -session-create (provider &rest args)
+  "Return a new session of PROVIDER, which is not started yet.
+PROVIDER is a key of `egent-providers'.  ARGS are keyword arguments to
+initialize further slots of `egent--session'."
   (let* ((config (or (cdr (assq provider egent-providers))
                      (error "Unknown provider: %s" provider)))
          (backend (or (plist-get config :type)
-                      (error "Provider %s has no :type" provider)))
+                      (error "Provider %s has no :type" provider))))
+    (apply #'-make-session backend :provider provider :config config args)))
+
+(defvar -stored-sessions-cache nil
+  "The last result of `egent--stored-sessions', as (KEY TIME . SESSIONS).")
+
+(defun -stored-sessions (provider directory)
+  "Return the sessions stored by PROVIDER in DIRECTORY, waiting for them.
+The result is as for `egent--session-list', or nil if listing the
+sessions fails.  A result at most a few seconds old is reused, so that
+`egent-session' lists the sessions only once when it offers them for
+completion and then looks up the chosen one."
+  (let ((key (cons provider
+                   (file-name-as-directory (expand-file-name directory)))))
+    (pcase -stored-sessions-cache
+      ((and `(,(pred (equal key)) ,time . ,sessions)
+            (guard (let ((current-time-list nil))
+                     (time-less-p (time-since time) 10))))
+       sessions)
+      (_
+       (let ((sessions (futur-blocking-wait-to-get-result
+                        (-futur-call (lambda ()
+                                       (-session-list (-session-create provider)
+                                                      (cdr key))))
+                        (lambda (err)
+                          (-log "Listing the sessions of %s failed: %s"
+                                provider (error-message-string err))
+                          nil))))
+         (setq -stored-sessions-cache
+               `(,key ,(let ((current-time-list nil)) (current-time))
+                      . ,sessions))
+         sessions)))))
+
+;;;###autoload
+(defun egent-session (provider directory &optional name)
+  "Start a session with PROVIDER working in DIRECTORY and show its buffer.
+NAME is the id or title of a session stored by PROVIDER, which is then
+resumed, or else the title of the new session.  If NAME is nil or
+empty, start a new untitled session.  This always makes a new buffer;
+to show an open session, use `egent-pop-to-session' or
+`egent-list-sessions'.
+
+Interactively, start a new untitled session with the provider given by
+`egent-current-provider', in the current project's root or, outside of
+projects, in `default-directory'.  With a prefix argument, ask for the
+provider, the directory and NAME, offering the stored sessions for
+completion."
+  (interactive
+   (let* ((select current-prefix-arg)
+          (provider (-provider select))
+          (root (if-let* ((project (project-current)))
+                    (project-root project)
+                  default-directory))
+          (directory (if select
+                         (read-directory-name "Directory: " root nil t)
+                       root)))
+     (list provider
+           directory
+           (when select
+             (completing-read
+              "Session (empty for a new one): "
+              (mapcar (lambda (stored)
+                        (or (plist-get stored :title) (plist-get stored :id)))
+                      (-stored-sessions provider directory)))))))
+  (let* ((directory (file-name-as-directory (expand-file-name directory)))
+         (name (unless (string-empty-p name) name))
+         (stored (when name
+                   (seq-find (lambda (stored)
+                               (or (equal name (plist-get stored :id))
+                                   (equal name (plist-get stored :title))))
+                             (-stored-sessions provider directory)))))
+    (pop-to-buffer
+     (if stored
+         (-new-session provider
+                       (file-name-as-directory
+                        (expand-file-name (or (plist-get stored :directory)
+                                              directory)))
+                       (plist-get stored :id)
+                       (plist-get stored :title))
+       (-new-session provider directory nil name)))))
+
+(defun -new-session (provider directory &optional id title)
+  "Start a session with PROVIDER in DIRECTORY and return its buffer.
+If ID is non-nil, resume the stored session with that id.  TITLE is the
+title of the session, if known.  The new buffer inherits
+`egent-current-provider'.  Prompts sent while the session starts are
+queued."
+  (let* ((session (-session-create provider
+                                   :directory directory
+                                   :id id
+                                   :title title
+                                   :updated (let ((current-time-list nil))
+                                              (current-time))))
          (current egent-current-provider)
-         (buffer (generate-new-buffer
-                  (-expand egent-buffer-name
-                           (-format-spec nil provider directory title)))))
+         (buffer (generate-new-buffer (-expand egent-buffer-name session))))
+    (setf (-session-buffer session) buffer)
     (with-current-buffer buffer
       (setq default-directory directory)
-      (egent-mode)
-      (setq egent-current-provider current)
-      (setq -session (-make-session backend
-                                    :provider provider
-                                    :config config
-                                    :buffer buffer
-                                    :directory directory))
-      (setf (-session-id -session) id
-            (-session-title -session) title
-            (-session-updated -session) (current-time))
+      (egent-session-mode)
+      (setq egent-current-provider current
+            -session session)
       (-update-prompt)
-      (-notice -session (format "%s %s in %s…"
-                                (if id "Resuming" "Starting")
-                                provider (abbreviate-file-name directory)))
-      (-start-session -session))
+      (-notice session (format "%s %s in %s…"
+                               (if id "Resuming" "Starting")
+                               provider (abbreviate-file-name directory))))
+    (-refresh session)
+    (-report-failure
+     session
+     (futur-bind (-futur-call #'-session-start session)
+                 (lambda (_)
+                   (unless (eq (-session-status session) 'dead)
+                     (setf (-session-status session) 'ready)
+                     (-notice session (if id "Session resumed." "Session started."))
+                     (-refresh session)
+                     (-next-prompt session))
+                   nil))
+     "Starting the session"
+     (lambda (_)
+       (setf (-session-status session) 'dead)
+       (-session-close session)
+       (-refresh session)))
     buffer))
 
-(defun -format-spec (session &optional provider directory title)
-  "Return the `format-spec' alist of SESSION, for buffer names and prompts.
-If SESSION is nil, use PROVIDER, DIRECTORY and TITLE instead."
-  (when session
-    (setq provider (-session-provider session)
-          directory (-session-directory session)
-          title (-session-title session)))
-  `((?p . ,(if provider (symbol-name provider) ""))
-    (?d . ,(if directory
-               (file-name-nondirectory (directory-file-name directory))
-             ""))
-    (?t . ,(or title "(untitled)"))))
-
-(defun -expand (template spec)
-  "Expand TEMPLATE, a string for `format-spec' or a function, with SPEC."
+(defun -expand (template session)
+  "Expand TEMPLATE, a buffer name or prompt, for SESSION.
+TEMPLATE is a function called with SESSION, or a string for
+`format-spec' with the specs described in `egent-buffer-name'."
   (if (functionp template)
-      (funcall template spec)
-    (format-spec template spec)))
+      (funcall template session)
+    (format-spec
+     template
+     `((?p . ,(symbol-name (-session-provider session)))
+       (?d . ,(file-name-nondirectory
+               (directory-file-name (-session-directory session))))
+       (?t . ,(or (-session-title session) "(untitled)"))))))
 
 (defun -update-names (session)
   "Update the buffer name and prompt of SESSION, after a title change."
   (let ((buffer (-session-buffer session)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (let ((name (-expand egent-buffer-name (-format-spec session))))
+        (let ((name (-expand egent-buffer-name session)))
           ;; Keep a name made unique from NAME, such as NAME<2>.
           (unless (string-match-p "\\`\\(?:<[0-9]+>\\)?\\'"
                                   (string-remove-prefix name (buffer-name)))
@@ -1296,7 +1324,7 @@ If SESSION is nil, use PROVIDER, DIRECTORY and TITLE instead."
 
 (defun egent-cancel ()
   "Cancel the current prompt turn and discard queued prompts."
-  (interactive nil egent-mode)
+  (interactive nil egent-session-mode)
   (let ((session (-current-session)))
     (when-let* ((queue (-session-queue session)))
       (setf (-session-queue session) nil)
@@ -1305,12 +1333,12 @@ If SESSION is nil, use PROVIDER, DIRECTORY and TITLE instead."
     (if (not (-session-turn session))
         (message "No prompt turn to cancel")
       (-with-session session (-cancel-permissions))
-      (-cancel session))
+      (-session-cancel session))
     (-refresh session)))
 
 (defun egent-answer ()
   "Answer the oldest pending permission request of the current session."
-  (interactive nil egent-mode)
+  (interactive nil egent-session-mode)
   (let* ((block (or (car -permissions)
                     (user-error "No pending permission request")))
          (data (-block-data block))
@@ -1346,12 +1374,13 @@ Interactively, ask for both."
      (list option
            (cdr (assoc (completing-read "Value: " choices nil t) choices)))))
   (let ((session (-current-session)))
-    (-run session
-          (futur-bind (if (eq option 'mode)
-                          (-futur-call #'-set-mode session value)
-                        (-futur-call #'-set-option session option value))
-                      (lambda (_) (-refresh session) nil))
-          "Setting the option")))
+    (-report-failure
+     session
+     (futur-bind (if (eq option 'mode)
+                     (-futur-call #'-session-set-mode session value)
+                   (-futur-call #'-session-set-option session option value))
+                 (lambda (_) (-refresh session) nil))
+     "Setting the option")))
 
 (defun egent-set-model (value)
   "Set the model of the current session to VALUE."
@@ -1375,12 +1404,12 @@ Interactively, ask for both."
 
 (defun egent-quit ()
   "Terminate the current session, keeping its buffer."
-  (interactive nil egent-mode)
+  (interactive nil egent-session-mode)
   (let ((session (-current-session)))
-    (when (-live-p session)
+    (when (-session-live-p session)
       (-with-session session (-cancel-permissions))
       (setf (-session-status session) 'dead)
-      (-shutdown session)
+      (-session-close session)
       (-notice session "Session terminated.")
       (-refresh session))))
 
@@ -1392,18 +1421,6 @@ current directory."
   (interactive)
   (pop-to-buffer (-session-buffer (-current-session))))
 
-;;;###autoload
-(defun egent-send-region (start end)
-  "Send the region between START and END as a prompt.
-The prompt goes to the session associated with the current buffer, as
-in `egent-pop-to-session'."
-  (interactive "r")
-  (let ((session (-current-session))
-        (text (buffer-substring-no-properties start end)))
-    (-with-session session
-      (-insert-block 'user (list :text text)))
-    (-submit session text)))
-
 ;;; Session list
 
 ;; The session list shows the open sessions and the sessions stored by
@@ -1414,7 +1431,7 @@ in `egent-pop-to-session'."
 
 (defvar-local -stored nil
   "Alist (PROVIDER . SESSIONS) of the stored sessions in the session list.
-SESSIONS is a list of plists, as returned by `egent--list-sessions'.")
+SESSIONS is a list of plists, as returned by `egent--session-list'.")
 
 (defvar-local -pending 0
   "Number of providers whose stored sessions are being listed.")
@@ -1432,17 +1449,14 @@ SESSIONS is a list of plists, as returned by `egent--list-sessions'.")
 The result has a property `egent-time' with TIME as a float, for sorting."
   (if (not time)
       ""
-    (propertize (format-time-string
-                 (if (time-less-p (time-subtract nil (* 20 3600)) time) "%R" "%F")
-                 time)
-                'egent-time (float-time time))))
+    (let ((current-time-list nil))
+      (propertize (format-time-string
+                   (if (time-less-p (time-subtract nil (* 20 3600)) time)
+                       "%R" "%F")
+                   time)
+                  'egent-time (float-time time)))))
 
-(defun -parse-time (string)
-  "Return the Lisp time of the ISO 8601 time STRING, or nil."
-  (when string
-    (ignore-errors (encode-time (iso8601-parse string)))))
-
-(defun -session-list-time< (a b)
+(defun -session-menu-time< (a b)
   "Return non-nil if the session list entry A was updated before B."
   (let ((time (lambda (entry)
                 (or (get-text-property 0 'egent-time (aref (cadr entry) 1)) 0))))
@@ -1473,7 +1487,11 @@ has no id yet."
   "Return the session list entry of STORED, a stored session of PROVIDER."
   (list (cons provider (plist-get stored :id))
         (vector (propertize "stored" 'face 'shadow)
-                (-format-time (-parse-time (plist-get stored :updated)))
+                (-format-time (when-let* ((updated (plist-get stored :updated)))
+                                (ignore-errors
+                                  (let ((current-time-list nil))
+                                    (encode-time
+                                     (parse-time-string updated))))))
                 (symbol-name provider)
                 (truncate-string-to-width (or (plist-get stored :title) "") 40
                                           nil nil t)
@@ -1481,7 +1499,7 @@ has no id yet."
                     (abbreviate-file-name directory)
                   ""))))
 
-(defun -session-list-entries ()
+(defun -session-menu-entries ()
   "Return the entries of the session list, for `tabulated-list-entries'."
   (let* ((providers (mapcar #'car (-providers)))
          (open (seq-filter
@@ -1510,19 +1528,18 @@ Update the list as the answers come in."
     (setq -stored nil
           -pending 0)
     (dolist (provider (seq-filter #'-provider-available-p (-providers)))
-      (let* ((name (car provider))
-             (backend (plist-get (cdr provider) :type))
-             (default-directory (or directory default-directory)))
-        (when (require (intern (format "egent-%s" backend)) nil t)
-          (incf -pending)
-          (futur-bind
-           (-futur-call #'-list-sessions backend name directory)
-           (lambda (sessions)
-             (-update-stored-sessions buffer name sessions))
-           (lambda (err)
-             (-log "Listing the sessions of %s failed: %s"
-                   name (-error-message err))
-             (-update-stored-sessions buffer name nil))))))
+      (let ((name (car provider))
+            (default-directory (or directory default-directory)))
+        (incf -pending)
+        (futur-bind
+         (-futur-call (lambda ()
+                        (-session-list (-session-create name) directory)))
+         (lambda (sessions)
+           (-update-stored-sessions buffer name sessions))
+         (lambda (err)
+           (-log "Listing the sessions of %s failed: %s"
+                 name (error-message-string err))
+           (-update-stored-sessions buffer name nil)))))
     (force-mode-line-update)))
 
 (defun -update-stored-sessions (buffer provider sessions)
@@ -1532,11 +1549,11 @@ Update the list as the answers come in."
       (decf -pending)
       (when sessions
         (push (cons provider sessions) -stored))
-      (-session-list-print)
+      (-session-menu-print)
       (force-mode-line-update)))
   nil)
 
-(defun -session-list-entry-buffer (id)
+(defun -session-menu-entry-buffer (id)
   "Return the buffer of the open session whose session list entry is ID.
 Return nil if the session is not open."
   (pcase id
@@ -1548,14 +1565,14 @@ Return nil if the session is not open."
                         (equal (-session-id session) session-id))))
                (buffer-list)))))
 
-(defun -session-list-buffer-at-point ()
+(defun -session-menu-buffer-at-point ()
   "Return the buffer of the session at point, opening it if needed.
 If the session at point is stored, resume it in a new buffer."
   (let ((id (or (tabulated-list-get-id) (user-error "No session here"))))
-    (or (-session-list-entry-buffer id)
+    (or (-session-menu-entry-buffer id)
         (pcase id
           ((pred bufferp)
-           (-session-list-print)
+           (-session-menu-print)
            (user-error "The session buffer has been killed"))
           (`(,provider . ,session-id)
            (let ((stored (seq-find (lambda (stored)
@@ -1569,61 +1586,61 @@ If the session at point is stored, resume it in a new buffer."
                            session-id
                            (plist-get stored :title))))))))
 
-(defun egent-session-list-visit ()
+(defun egent-session-menu-visit ()
   "Show the session at point, resuming it if it is stored."
-  (interactive nil egent-session-list-mode)
-  (pop-to-buffer (-session-list-buffer-at-point)))
+  (interactive nil egent-session-menu-mode)
+  (pop-to-buffer (-session-menu-buffer-at-point)))
 
-(defun egent-session-list-display ()
+(defun egent-session-menu-display ()
   "Show the session at point in another window, without selecting it."
-  (interactive nil egent-session-list-mode)
-  (display-buffer (-session-list-buffer-at-point) t))
+  (interactive nil egent-session-menu-mode)
+  (display-buffer (-session-menu-buffer-at-point) t))
 
-(defun -session-list-open-buffer ()
+(defun -session-menu-open-buffer ()
   "Return the buffer of the open session at point, or signal an error."
-  (or (-session-list-entry-buffer (tabulated-list-get-id))
+  (or (-session-menu-entry-buffer (tabulated-list-get-id))
       (user-error "No open session here")))
 
-(defun egent-session-list-quit-session ()
+(defun egent-session-menu-quit-session ()
   "Terminate the session at point, keeping its buffer."
-  (interactive nil egent-session-list-mode)
-  (with-current-buffer (-session-list-open-buffer)
+  (interactive nil egent-session-menu-mode)
+  (with-current-buffer (-session-menu-open-buffer)
     (egent-quit)))
 
-(defun egent-session-list-kill-buffer ()
+(defun egent-session-menu-kill-buffer ()
   "Kill the buffer of the session at point, terminating the session."
-  (interactive nil egent-session-list-mode)
-  (kill-buffer (-session-list-open-buffer))
-  (-session-list-print))
+  (interactive nil egent-session-menu-mode)
+  (kill-buffer (-session-menu-open-buffer))
+  (-session-menu-print))
 
-(defvar-keymap egent-session-list-mode-map
-  :doc "Keymap for `egent-session-list-mode'."
-  "RET" #'egent-session-list-visit
-  "o" #'egent-session-list-display
-  "C-o" #'egent-session-list-display
-  "k" #'egent-session-list-quit-session
-  "D" #'egent-session-list-kill-buffer)
+(defvar-keymap egent-session-menu-mode-map
+  :doc "Keymap for `egent-session-menu-mode'."
+  "RET" #'egent-session-menu-visit
+  "o" #'egent-session-menu-display
+  "C-o" #'egent-session-menu-display
+  "k" #'egent-session-menu-quit-session
+  "D" #'egent-session-menu-kill-buffer)
 
-(define-derived-mode egent-session-list-mode tabulated-list-mode
+(define-derived-mode egent-session-menu-mode tabulated-list-mode
   "Egent Sessions"
   "Major mode for listing Egent sessions.
 The list shows the open sessions and the sessions stored by the
 providers, most recently updated first.
-\\{egent-session-list-mode-map}"
+\\{egent-session-menu-mode-map}"
   :interactive nil
   (setq tabulated-list-format [("State" 10 t)
-                               ("Updated" 10 -session-list-time<)
+                               ("Updated" 10 -session-menu-time<)
                                ("Provider" 10 t)
                                ("Title" 40 t)
                                ("Directory" 0 t)]
         tabulated-list-sort-key '("Updated" . t)
-        tabulated-list-entries #'-session-list-entries
+        tabulated-list-entries #'-session-menu-entries
         tabulated-list-padding 1
         mode-line-process '(:eval (when (plusp -pending) ":Loading")))
   (add-hook 'tabulated-list-revert-hook #'-list-stored-sessions nil t)
   (tabulated-list-init-header))
 
-(defun -session-list-print ()
+(defun -session-menu-print ()
   "Print the session list in the current buffer.
 Keep point, and the point of the windows showing the buffer, on the
 same session, or move it to the top if the session is gone."
@@ -1640,12 +1657,12 @@ same session, or move it to the top if the session is gone."
            (forward-line 1))
          (if (and id (not (eobp))) (point) (point-min)))))))
 
-(defun -refresh-session-lists ()
+(defun -refresh-session-menus ()
   "Update the displayed session lists."
   (dolist (buffer (seq-uniq (mapcar #'window-buffer (window-list-1 nil 'nomini t))))
     (with-current-buffer buffer
-      (when (derived-mode-p 'egent-session-list-mode)
-        (-session-list-print)))))
+      (when (derived-mode-p 'egent-session-menu-mode)
+        (-session-menu-print)))))
 
 ;;;###autoload
 (defun egent-list-sessions (&optional all)
@@ -1653,18 +1670,21 @@ same session, or move it to the top if the session is gone."
 Show the sessions of the providers given by `egent-current-provider'.
 Show the stored sessions of the current project, or of all directories
 if ALL is non-nil, interactively with a prefix argument.  In the list,
-\\<egent-session-list-mode-map>\\[egent-session-list-visit] shows a session, resuming it if it is stored."
+\\<egent-session-menu-mode-map>\\[egent-session-menu-visit] shows a session, resuming it if it is stored."
   (interactive "P")
-  (let ((directory (unless all (-project-directory)))
+  (let ((directory (unless all
+                     (if-let* ((project (project-current)))
+                         (project-root project)
+                       default-directory)))
         (current egent-current-provider)
         (buffer (get-buffer-create "*Egent Sessions*")))
     (with-current-buffer buffer
-      (egent-session-list-mode)
+      (egent-session-menu-mode)
       (setq egent-current-provider current
             default-directory (or directory default-directory)
             -list-directory directory)
       (-list-stored-sessions)
-      (-session-list-print))
+      (-session-menu-print))
     (pop-to-buffer buffer)))
 
 ;; Local Variables:

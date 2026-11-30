@@ -1,6 +1,7 @@
 - Emacs is installed at /home/augusto/.opt/emacs/src/emacs
 - T3 runs with `npx t3@latest`
 - Do not commit to main branch or stage things in the main branch
+- If told "review in stash", look at the latest git stash. It will contain comments and code changes for you to consider (but not directly copy to the codebase).
 
 # egent.el
 - Private symbols start with `-`.  This is expanded via the shorthand mechanism to the usual `egent--` prefix.

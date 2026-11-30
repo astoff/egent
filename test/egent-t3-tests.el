@@ -184,10 +184,10 @@ If ID is an existing item id, update that item."
 
 (ert-deftest egent-t3-start ()
   (-with-t3-session
-    (let ((header (egent--header-line)))
+    (let ((header (-header-line)))
       (should (string-match-p "mode: Default" header))
       (should (string-match-p "model: Opus" header)))
-    (should (equal (egent--t3-project-id -session) "project-1"))
+    (should (equal (egent--t3-session-project-id -session) "project-1"))
     ;; Disabled providers are not offered.
     (should-not (egent--option -session "provider"))))
 
@@ -206,7 +206,7 @@ If ID is an existing item id, update that item."
       (should (string-match-p "Thinking" text))
       (should (string-match-p "Read ✓" text))
       (should (string-match-p "^Hello \\*world\\*$" text))
-      (should (string-match-p "Fake thread" (egent--header-line))))
+      (should (string-match-p "Fake thread" (-header-line))))
     ;; The mode can't change any more.
     (should-not (egent--session-modes -session))
     ;; A second prompt goes to the same thread.
@@ -219,13 +219,14 @@ If ID is an existing item id, update that item."
 (ert-deftest egent-t3-model ()
   (-with-t3-session
     (egent-set-option "effort" "low")
-    (-wait (lambda () (equal (alist-get "effort" (egent--t3-model-options -session)
+    (-wait (lambda () (equal (alist-get "effort"
+                                        (egent--t3-session-model-options -session)
                                         nil nil #'equal)
                              "low")))
     (egent-set-model "claude-haiku-5-5")
-    (-wait (lambda () (string-match-p "model: Haiku" (egent--header-line))))
+    (-wait (lambda () (string-match-p "model: Haiku" (-header-line))))
     ;; Haiku has no effort option.
-    (should-not (egent--t3-model-options -session))
+    (should-not (egent--t3-session-model-options -session))
     (-send "hello")
     (should (equal (plist-get (plist-get (alist-get "t3_thread_launch" -t3-calls
                                                     nil nil #'equal)
@@ -266,7 +267,8 @@ If ID is an existing item id, update that item."
     (-send "hello")
     (should (equal (egent--session-id -session) "thread-1"))
     (let ((stored (futur-blocking-wait-to-get-result
-                   (egent--list-sessions 't3 't3 temporary-file-directory))))
+                   (egent--session-list (egent--session-create 't3)
+                                        temporary-file-directory))))
       (should (equal (plist-get (car stored) :title) "Old thread"))
       (should (equal (plist-get (car stored) :directory)
                      (directory-file-name temporary-file-directory))))

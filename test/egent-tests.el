@@ -77,6 +77,25 @@ Unless NO-WAIT, wait for the agent to finish."
         (setq pos next)))
     (apply #'concat (nreverse parts))))
 
+(defun -format-mode-line (format)
+  "Return the text of the mode line construct FORMAT.
+This handles the constructs of `egent--header-line-format', since
+`format-mode-line' returns the empty string in batch mode."
+  (pcase format
+    ((pred stringp) format)
+    ('nil "")
+    (`(:eval ,form) (-format-mode-line (eval form t)))
+    (`(:propertize ,elt . ,_) (-format-mode-line elt))
+    ((and (pred symbolp) (pred boundp)) (-format-mode-line (symbol-value format)))
+    (`(,(and (pred symbolp) symbol) ,then . ,else)
+     (-format-mode-line (if (symbol-value symbol) then (car else))))
+    ((pred consp) (mapconcat #'-format-mode-line format))
+    (_ "")))
+
+(defun -header-line ()
+  "Return the text of the header line of the current buffer."
+  (-format-mode-line header-line-format))
+
 (defun -block-of-type (type)
   "Return the last block of TYPE in the current buffer."
   (let ((pos (point-max))
@@ -91,7 +110,7 @@ Unless NO-WAIT, wait for the agent to finish."
 (ert-deftest egent-start ()
   (-with-session
     (let ((text (-visible-text))
-          (header (egent--header-line)))
+          (header (-header-line)))
       (should (string-match-p "Starting fake in" text))
       (should (string-match-p "Banner" text))
       (should (string-match-p "Session started\\." text))
@@ -108,7 +127,7 @@ Unless NO-WAIT, wait for the agent to finish."
       (should (string-match-p "Thinking" text))
       (should-not (string-match-p "Let me think\\." text))
       (should (string-match-p "^Hello \\*world\\*$" text))
-      (should (string-match-p "cost: 0\\.50 USD" (egent--header-line))))
+      (should (string-match-p "cost: 0\\.50 USD" (-header-line))))
     ;; Expand the thought.
     (egent--toggle-block (-block-of-type 'thought))
     (should (string-match-p "Let me think\\." (-visible-text)))
@@ -189,9 +208,9 @@ Unless NO-WAIT, wait for the agent to finish."
 (ert-deftest egent-options ()
   (-with-session
     (egent-set-option "model" "smart")
-    (-wait (lambda () (string-match-p "model: Smart" (egent--header-line))))
+    (-wait (lambda () (string-match-p "model: Smart" (-header-line))))
     (egent-set-mode "code")
-    (-wait (lambda () (string-match-p "mode: Code" (egent--header-line))))))
+    (-wait (lambda () (string-match-p "mode: Code" (-header-line))))))
 
 (ert-deftest egent-initial-config ()
   (let* ((egent-providers `((fake :type acp
@@ -203,8 +222,8 @@ Unless NO-WAIT, wait for the agent to finish."
     (unwind-protect
         (with-current-buffer buffer
           (-wait (lambda () (eq (egent--session-status -session) 'ready)))
-          (should (string-match-p "mode: Code" (egent--header-line)))
-          (should (string-match-p "model: Smart" (egent--header-line))))
+          (should (string-match-p "mode: Code" (-header-line)))
+          (should (string-match-p "model: Smart" (-header-line))))
       (kill-buffer buffer))))
 
 (ert-deftest egent-read-file ()
@@ -263,17 +282,6 @@ Unless NO-WAIT, wait for the agent to finish."
     (should (equal (egent--mode-line-process) ":Terminated"))
     (should-error (-send "hello") :type 'user-error)))
 
-(ert-deftest egent-send-region ()
-  (-with-session
-    (with-temp-buffer
-      (setq default-directory temporary-file-directory)
-      (insert "from elsewhere")
-      (egent-send-region (point-min) (point-max)))
-    (-wait #'-idle-p)
-    (let ((text (-visible-text)))
-      (should (string-match-p "^fake> from elsewhere$" text))
-      (should (string-match-p "Echo: from elsewhere" text)))))
-
 (ert-deftest egent-missing-command ()
   (let* ((egent-providers '((nope :type acp
                              :command ("egent-no-such-agent"))))
@@ -287,8 +295,10 @@ Unless NO-WAIT, wait for the agent to finish."
 
 (ert-deftest egent-buffer-name ()
   (let ((egent-buffer-name "*%p %d: %t*")
-        (egent-prompt-format (lambda (spec)
-                               (propertize (concat (alist-get ?t spec) "> ")
+        (egent-prompt-format (lambda (session)
+                               (propertize (concat (or (egent--session-title session)
+                                                       "(untitled)")
+                                                   "> ")
                                            'face 'bold))))
     (-with-session
       (should (equal (buffer-name)
@@ -393,7 +403,7 @@ Unless NO-WAIT, wait for the agent to finish."
             (should (string-match-p "^ stored +2026-11-27 +fake +Old session"
                                     (buffer-substring (pos-bol) (pos-eol))))
             ;; Resume it.
-            (egent-session-list-visit)
+            (egent-session-menu-visit)
             (let ((-session egent--session))
               (unwind-protect
                   (progn
@@ -415,7 +425,7 @@ Unless NO-WAIT, wait for the agent to finish."
                     ;; In the list, point follows the resumed session,
                     ;; which is now open and second.
                     (with-current-buffer "*Egent Sessions*"
-                      (egent--session-list-print)
+                      (egent--session-menu-print)
                       (should (equal (tabulated-list-get-id) '(fake . "stored-1")))
                       (should (= (line-number-at-pos) 2))
                       (should (string-match-p "^ idle "
@@ -423,10 +433,37 @@ Unless NO-WAIT, wait for the agent to finish."
                 (kill-buffer))))
         (kill-buffer "*Egent Sessions*")))))
 
+(ert-deftest egent-session-name ()
+  ;; Futur continuations don't see `let' bindings, so set the global
+  ;; value too.
+  (let ((saved egent-providers))
+    (setq egent-providers `((fake :type acp
+                             :command ("python3" ,-agent-script))))
+    (unwind-protect
+        (pcase-dolist (`(,name ,id ,title)
+                       '(("Old session" "stored-1" "Old session")
+                         ("stored-1" "stored-1" "Old session")
+                         ("New one" nil "New one")
+                         ("" nil nil)
+                         (nil nil nil)))
+          (let* ((buffer (save-window-excursion
+                           (egent-session 'fake temporary-file-directory name)))
+                 (-session (buffer-local-value 'egent--session buffer)))
+            (unwind-protect
+                (progn
+                  (should (equal (egent--session-title -session) title))
+                  (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+                  (if id
+                      (should (equal (egent--session-id -session) id))
+                    (should-not (equal (egent--session-id -session) "stored-1"))))
+              (kill-buffer buffer))))
+      (setq egent-providers saved
+            egent--stored-sessions-cache nil))))
+
 (ert-deftest egent-collapse-activity ()
   (dolist (setting '(nil t butlast))
     (with-temp-buffer
-      (egent-mode)
+      (egent-session-mode)
       (let* ((egent-collapse-activity setting)
              (session (egent--acp-session-create :buffer (current-buffer)))
              (hidden (lambda (key) (egent--block-hidden
