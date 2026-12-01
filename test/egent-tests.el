@@ -29,7 +29,7 @@
 
 ;; Set globally: parts of the rendering happen in futur continuations,
 ;; which don't see `let' bindings.
-(setq egent-markdown-renderer t)
+(setq egent-markdown-renderer 'ignore)
 
 (defun -wait (predicate &optional timeout)
   "Wait until PREDICATE returns non-nil, or fail after TIMEOUT seconds."
@@ -47,7 +47,7 @@
 (defmacro -with-session (&rest body)
   "Run BODY in the buffer of a new session with the fake agent."
   (declare (indent 0) (debug t))
-  `(let* ((egent-providers `((fake :type acp
+  `(let* ((egent-providers `((fake :backend acp
                               :command ("python3" ,-agent-script))))
           (buffer (egent--new-session 'fake temporary-file-directory))
           (-session (buffer-local-value 'egent--session buffer)))
@@ -217,7 +217,7 @@ This handles the constructs of `egent--header-line-format', since
     (-wait (lambda () (string-match-p "mode: Code" (-header-line))))))
 
 (ert-deftest egent-initial-config ()
-  (let* ((egent-providers `((fake :type acp
+  (let* ((egent-providers `((fake :backend acp
                              :command ("python3" ,-agent-script)
                              :mode "code"
                              :options (("model" . "smart")))))
@@ -287,7 +287,7 @@ This handles the constructs of `egent--header-line-format', since
     (should-error (-send "hello") :type 'user-error)))
 
 (ert-deftest egent-missing-command ()
-  (let* ((egent-providers '((nope :type acp
+  (let* ((egent-providers '((nope :backend acp
                              :command ("egent-no-such-agent"))))
          (buffer (egent--new-session 'nope temporary-file-directory))
          (-session (buffer-local-value 'egent--session buffer)))
@@ -336,7 +336,7 @@ This handles the constructs of `egent--header-line-format', since
         (should (equal (buffer-name) name))))))
 
 (ert-deftest egent-current-provider ()
-  (let ((egent-providers '((a :type acp) (b :type acp)))
+  (let ((egent-providers '((a :backend acp) (b :backend acp)))
         (asked nil))
     (cl-letf (((symbol-function 'completing-read)
                (lambda (_prompt collection &rest _)
@@ -350,10 +350,10 @@ This handles the constructs of `egent--header-line-format', since
         (setq asked nil)
         ;; With exactly one, don't.
         (setq egent-current-provider 'a)
-        (should (equal (egent--providers) '((a :type acp))))
+        (should (equal (egent--providers) '((a :backend acp))))
         (should (eq (egent--read-provider) 'a))
         (setq egent-current-provider '(nope b a))
-        (should (equal (egent--providers) '((b :type acp) (a :type acp))))
+        (should (equal (egent--providers) '((b :backend acp) (a :backend acp))))
         (should (eq (egent--read-provider) 'a))
         (should (equal asked '(("b" "a"))))
         (setq egent-current-provider 'nope)
@@ -364,9 +364,9 @@ This handles the constructs of `egent--header-line-format', since
 (ert-deftest egent-set-current-provider ()
   ;; A new session buffer has the provider of its session as the
   ;; current provider, whatever it is in the calling buffer.
-  (let ((egent-providers `((fake :type acp
+  (let ((egent-providers `((fake :backend acp
                             :command ("python3" ,-agent-script))
-                           (other :type acp))))
+                           (other :backend acp))))
     (with-temp-buffer
       (setq egent-current-provider '(other fake))
       (let ((buffer (egent--new-session 'fake temporary-file-directory)))
@@ -381,9 +381,9 @@ This handles the constructs of `egent--header-line-format', since
 (ert-deftest egent-session-interactive ()
   ;; The prompts are: the directory, with a prefix argument; the
   ;; provider, unless there is only one; always the session.
-  (let ((egent-providers `((fake :type acp
+  (let ((egent-providers `((fake :backend acp
                             :command ("python3" ,-agent-script))
-                           (other :type acp)))
+                           (other :backend acp)))
         (prompts nil)
         (root (file-name-as-directory temporary-file-directory)))
     (cl-letf (((symbol-function 'read-directory-name)
@@ -394,7 +394,7 @@ This handles the constructs of `egent--header-line-format', since
                (lambda (prompt &rest _)
                  (push (car (split-string prompt " (\\|:")) prompts)
                  (if (string-prefix-p "Provider" prompt) "fake" "")))
-              ((symbol-function 'egent--stored-sessions) (lambda (&rest _) nil)))
+              ((symbol-function 'egent--saved-sessions) (lambda (&rest _) nil)))
       (let (args)
         (dolist (case '((nil (egent-current-provider . nil)
                              ("Provider" "Session (empty for a new one)"))
@@ -456,7 +456,7 @@ This handles the constructs of `egent--header-line-format', since
   ;; The list is printed in futur continuations, which don't see `let'
   ;; bindings, so set the global value too.
   (let ((saved egent-providers))
-    (setq egent-providers `((fake :type acp
+    (setq egent-providers `((fake :backend acp
                              :command ("python3" ,-agent-script))))
     (unwind-protect
         (-test-list-sessions)
@@ -469,7 +469,7 @@ This handles the constructs of `egent--header-line-format', since
       (egent-list-sessions)
       (unwind-protect
           (with-current-buffer "*Egent Sessions: fake*"
-            (-wait (lambda () (zerop egent--pending)))
+            (-wait (lambda () (zerop egent--session-menu-pending)))
             (goto-char (point-min))
             ;; The open session comes first, being the most recent.
             (should (string-match-p "^ idle +[0-9:]+ +fake "
@@ -478,9 +478,9 @@ This handles the constructs of `egent--header-line-format', since
                            (cons 'fake (egent--session-id
                                         (buffer-local-value 'egent--session
                                                             session-buffer)))))
-            ;; Then the stored one.
+            ;; Then the saved one.
             (forward-line 1)
-            (should (string-match-p "^ stored +2026-11-27 +fake +Old session"
+            (should (string-match-p "^ inactive +2026-11-27 +fake +Old session"
                                     (buffer-substring (pos-bol) (pos-eol))))
             ;; Resume it.
             (egent-session-menu-visit)
@@ -517,7 +517,7 @@ This handles the constructs of `egent--header-line-format', since
   ;; Futur continuations don't see `let' bindings, so set the global
   ;; value too.
   (let ((saved egent-providers))
-    (setq egent-providers `((fake :type acp
+    (setq egent-providers `((fake :backend acp
                              :command ("python3" ,-agent-script))))
     (unwind-protect
         (pcase-dolist (`(,name ,id ,title)
@@ -538,13 +538,13 @@ This handles the constructs of `egent--header-line-format', since
                     (should-not (equal (egent--session-id -session) "stored-1"))))
               (kill-buffer buffer))))
       (setq egent-providers saved
-            egent--stored-sessions-cache nil))))
+            egent--saved-sessions-cache nil))))
 
 (ert-deftest egent-list-sessions-buffer ()
   ;; The three cases of `egent-list-sessions': everything; everything of
   ;; the current providers; one directory, with the providers of its
   ;; dir-locals.
-  (let* ((egent-providers '((a :type acp) (b :type acp) (c :type acp)))
+  (let* ((egent-providers '((a :backend acp) (b :backend acp) (c :backend acp)))
          (root (file-name-as-directory (make-temp-file "egent-list" t)))
          (inside (file-name-as-directory (expand-file-name "sub" root)))
          (outside (file-name-as-directory (make-temp-file "egent-other" t)))
@@ -552,7 +552,7 @@ This handles the constructs of `egent--header-line-format', since
     (make-directory inside)
     (with-temp-file (expand-file-name ".dir-locals.el" root)
       (prin1 '((nil . ((egent-current-provider . (b c))))) (current-buffer)))
-    (cl-letf (((symbol-function 'egent--list-stored-sessions) #'ignore))
+    (cl-letf (((symbol-function 'egent--list-saved-sessions) #'ignore))
       (save-window-excursion
         (unwind-protect
             (progn
@@ -563,10 +563,11 @@ This handles the constructs of `egent--header-line-format', since
                   (with-current-buffer (generate-new-buffer " *egent-open*")
                     (push (current-buffer) buffers)
                     (egent-session-mode)
-                    (setq egent--session
+                    (setq default-directory directory
+                          egent--session
                           (egent--acp-session-create
-                           :buffer (current-buffer) :provider provider
-                           :directory directory :id (symbol-name provider))))))
+                           :buffer (current-buffer) :provider (list provider)
+                           :id (symbol-name provider))))))
               ;; 1. Everything.
               (with-temp-buffer
                 (egent-list-sessions)
@@ -620,7 +621,7 @@ This handles the constructs of `egent--header-line-format', since
   ;; while the history of a resumed session is replayed and after that,
   ;; also in the window.
   (let ((saved egent-providers))
-    (setq egent-providers `((fake :type acp
+    (setq egent-providers `((fake :backend acp
                              :command ("python3" ,-agent-script))))
     (unwind-protect
         (save-window-excursion
@@ -648,7 +649,7 @@ This handles the constructs of `egent--header-line-format', since
                 (let ((kill-buffer-query-functions nil))
                   (kill-buffer buffer))))))
       (setq egent-providers saved
-            egent--stored-sessions-cache nil))))
+            egent--saved-sessions-cache nil))))
 
 (ert-deftest egent-scroll-to-bottom ()
   ;; With point at the end of the buffer, the window scrolls to show it
@@ -659,10 +660,10 @@ This handles the constructs of `egent--header-line-format', since
           (progn
             (switch-to-buffer buffer)
             (egent-session-mode)
+            (setq default-directory temporary-file-directory)
             (let* ((window (selected-window))
                    (session (egent--acp-session-create
-                             :buffer buffer :provider 'fake
-                             :directory temporary-file-directory))
+                             :buffer buffer :provider (list 'fake)))
                    (row (lambda ()
                           (count-screen-lines (window-start window) (point) t window)))
                    (height (window-body-height window)))
@@ -743,8 +744,8 @@ This handles the constructs of `egent--header-line-format', since
 (provide 'egent-tests)
 ;;; egent-tests.el ends here
 
-(ert-deftest egent-stored-session-table ()
-  (let* ((table (egent--stored-session-table
+(ert-deftest egent-saved-session-table ()
+  (let* ((table (egent--saved-session-table
                  'fake '((:id "a" :title "First" :directory "/tmp/x/"
                     :updated "2026-01-02T03:04:05Z")
                    (:id "b")
@@ -761,9 +762,9 @@ This handles the constructs of `egent--header-line-format', since
     (should (equal (get-text-property 0 'display annotation)
                    '(space :align-to (+ left 20))))
     (should (equal (substring-no-properties
-                    (egent--truncate-start "~/abcdefghij/klmnop/" 12))
+                    (egent--truncate-left "~/abcdefghij/klmnop/" 12))
                    "…hij/klmnop/"))
-    (should (equal (egent--truncate-start "~/short/" 12) "~/short/"))
+    (should (equal (egent--truncate-left "~/short/" 12) "~/short/"))
     ;; Without time and directory, only the provider is left.
     (should (equal (string-trim (substring-no-properties (funcall annotate "b")))
                    "fake"))))

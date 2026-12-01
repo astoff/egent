@@ -24,7 +24,7 @@
 
 ;; A Egent backend for agents speaking the Agent Client Protocol
 ;; (https://agentclientprotocol.com), built on acp.el.  Agents are
-;; configured in `egent-providers' with `:type acp' and the
+;; configured in `egent-providers' with `:backend acp' and the
 ;; `:command' that starts them.
 
 ;;; Code:
@@ -48,10 +48,16 @@ The params of the latest `auth/status_update' notification, as sent.")
 Hash table from tool call ids to alists with their accumulated state."))
 
 ;;;###autoload
-(progn
-  (autoload '-acp-session-create "egent-acp")
-  (put 'acp '-create-session #'-acp-session-create)
-  (put 'acp '-list-sessions #'-acp-list-sessions))
+(defun -acp-backend (action &rest args)
+  "Perform ACTION with ARGS for the ACP backend.
+See `egent--backend-call'."
+  (pcase action
+    ('create-session (apply #'-acp-session-create args))
+    ('list-sessions (apply #'-acp-list-sessions args))
+    (_ (error "Unknown backend action: %s" action))))
+
+;;;###autoload
+(put 'acp 'egent-backend #'-acp-backend)
 
 ;;; Requests
 
@@ -354,10 +360,10 @@ Then show the tool call.  Return the tool call id."
 
 (defun -acp-make-client (session)
   "Create the acp.el client of SESSION and subscribe to its messages."
-  (let* ((config (-session-config session))
+  (let* ((config (cdr (-session-provider session)))
          (command (or (plist-get config :command)
                       (user-error "Provider %s has no :command"
-                                  (-session-provider session))))
+                                  (car (-session-provider session)))))
          (buffer (-session-buffer session))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command)
@@ -375,7 +381,7 @@ Then show the tool call.  Return the tool call id."
                      (-acp-handle-request session r))))
     (acp-subscribe-to-errors
      :client client :buffer buffer
-     :on-error (lambda (e) (-log "%s stderr: %s" (-session-provider session)
+     :on-error (lambda (e) (-log "%s stderr: %s" (car (-session-provider session))
                                  (string-trim-right (or (alist-get 'message e) "")))))
     client))
 
@@ -390,7 +396,7 @@ Then show the tool call.  Return the tool call id."
 (defun -acp-configure (session)
   "Apply the initial :mode and :options of SESSION's provider configuration.
 Return a futur that completes when done."
-  (let* ((config (-session-config session))
+  (let* ((config (cdr (-session-provider session)))
          (mode (plist-get config :mode))
          (futur (if (and mode (not (equal mode (-session-mode session))))
                     (-session-set-mode session mode)
@@ -432,7 +438,7 @@ Return a futur that completes when done."
         t))))
 
 (defun -acp-load (session)
-  "Load the stored session of SESSION, whose id is set.
+  "Load the saved session of SESSION, whose id is set.
 The agent replays the history of the session as updates.  Return a
 futur of the response."
   (unless (eq (alist-get 'loadSession (-acp-session-capabilities session)) t)
@@ -447,7 +453,7 @@ futur of the response."
 
 ;;;###autoload
 (defun -acp-list-sessions (provider directory)
-  "Return a futur of the sessions stored by PROVIDER in DIRECTORY."
+  "Return a futur of the sessions saved by PROVIDER in DIRECTORY."
   (let* ((config (cdr (assq provider egent-providers)))
          (command (plist-get config :command))
          (client (acp-make-client :command (car command)

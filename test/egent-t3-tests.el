@@ -156,7 +156,7 @@ If ID is an existing item id, update that item."
 (defmacro -with-t3-session (&rest body)
   "Run BODY in the buffer of a new session with the fake T3 server."
   (declare (indent 0) (debug t))
-  `(let ((egent-providers '((t3 :type t3)))
+  `(let ((egent-providers '((t3 :backend t3)))
          (-t3-items nil)
          (-t3-runs nil)
          (-t3-script nil)
@@ -266,10 +266,10 @@ If ID is an existing item id, update that item."
     ;; Make the thread of this session exist, then resume it elsewhere.
     (-send "hello")
     (should (equal (egent--session-id -session) "thread-1"))
-    (let ((stored (futur-blocking-wait-to-get-result
+    (let ((saved (futur-blocking-wait-to-get-result
                    (egent--provider-sessions 't3 temporary-file-directory))))
-      (should (equal (plist-get (car stored) :title) "Old thread"))
-      (should (equal (plist-get (car stored) :directory)
+      (should (equal (plist-get (car saved) :title) "Old thread"))
+      (should (equal (plist-get (car saved) :directory)
                      (directory-file-name temporary-file-directory))))
     ;; The directory of a thread is the root of its project: threads are
     ;; listed for a directory only if their project is inside it.

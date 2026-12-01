@@ -26,7 +26,7 @@
 ;; through the MCP endpoint of the server, `egent-t3-url'.  The first
 ;; connection asks to approve Emacs in a web browser.
 ;;
-;; Configure a provider in `egent-providers' with `:type t3'.  The
+;; Configure a provider in `egent-providers' with `:backend t3'.  The
 ;; following properties are recognized, besides `:mode' and
 ;; `:options' (see `egent-providers'):
 ;;
@@ -130,10 +130,16 @@ Texts of prompts sent from Emacs whose user messages are not yet seen.")
   (timer nil :documentation "Timer of the idle polling."))
 
 ;;;###autoload
-(progn
-  (autoload '-t3-session-create "egent-t3")
-  (put 't3 '-create-session #'-t3-session-create)
-  (put 't3 '-list-sessions #'-t3-list-sessions))
+(defun -t3-backend (action &rest args)
+  "Perform ACTION with ARGS for the T3 backend.
+See `egent--backend-call'."
+  (pcase action
+    ('create-session (apply #'-t3-session-create args))
+    ('list-sessions (apply #'-t3-list-sessions args))
+    (_ (error "Unknown backend action: %s" action))))
+
+;;;###autoload
+(put 't3 'egent-backend #'-t3-backend)
 
 ;;; Persistent state
 
@@ -1020,7 +1026,7 @@ If PROJECT-ID is nil, return the threads of all projects."
             threads)))
 (defun -t3-initial-selection (session)
   "Choose the provider and model of SESSION from its config and the defaults."
-  (let* ((config (-session-config session))
+  (let* ((config (cdr (-session-provider session)))
          (caps (-t3-session-capabilities session))
          (providers (-t3-providers session))
          (find (lambda (id)
@@ -1071,7 +1077,7 @@ Return a futur."
       (futur-let* ((project <- (-t3-find-project (-session-directory session))))
         (setf (-t3-session-project-id session) project)
         (-t3-initial-selection session)
-        (let ((config (-session-config session)))
+        (let ((config (cdr (-session-provider session))))
           (pcase-dolist (`(,id . ,value) (plist-get config :options))
             (-t3-apply-option session id value))
           (-update-info session
