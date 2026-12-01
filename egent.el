@@ -1149,9 +1149,21 @@ Return nil if STRING is nil."
   "Header line of session buffers, a mode line construct.")
 (put '-header-line-format 'risky-local-variable t)
 
+(defun -maybe-complete (command)
+  "Run COMMAND, then complete if originally just after prompt.
+To be used as :filter property of a menu item."
+  (when (and (get-text-property (1- (point)) 'egent-prompt)
+             (not (get-text-property (point) 'egent-prompt)))
+    (lambda () (interactive)
+      (setq this-command command)
+      (call-interactively command)
+      (completion-at-point))))
+
 (defvar-keymap egent-session-mode-map
   :doc "Keymap for `egent-session-mode'."
   "S-<return>" #'newline
+  "/" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
+  "@" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
   "C-c C-c" #'egent-cancel
   "C-c C-a" #'egent-answer
   "C-c C-s" #'egent-set-option
