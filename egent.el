@@ -56,6 +56,7 @@
 (require 'project)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'treesit)
 
 ;;; Customization
 
@@ -139,15 +140,12 @@ are always shown.  Clicking the icon of a block toggles its details."
                  (const :tag "Always" t)
                  (const :tag "All but the latest" butlast)))
 
-(defcustom egent-markdown-renderer nil
-  "How to render the Markdown text of agent messages.
-If set to a major mode symbol like `gfm-view-mode', or the
-`markdown-ts-view-mode' of Emacs, use that mode to render messages.
-If `ignore', show the text as is.  If nil, use `gfm-view-mode' if available,
-else show the text as is."
-  :type '(choice (const :tag "Plain text" ignore)
-                 (const :tag "Auto-detect" nil)
-                 (function :tag "Renderer")))
+(defcustom egent-render-markdown t
+  "Whether to render the Markdown text of agent messages.
+Rendering uses `markdown-ts-mode' and needs the tree-sitter grammars
+for `markdown' and `markdown-inline'.  Messages are shown as plain text
+if the grammars are missing."
+  :type 'boolean)
 
 (defface egent-activity '((t :inherit shadow))
   "Face for tool calls, plans and other activity in session buffers.")
@@ -462,8 +460,7 @@ give a file and its old and new contents, and a diff is shown."
       (let ((content (point)))
         (pcase (plist-get item :type)
           ('markdown
-           (insert (plist-get item :text))
-           (-render-markdown content (point)))
+           (insert (plist-get item :text)))
           ('text
            (insert (plist-get item :text))
            (when-let* ((face (plist-get item :face)))
@@ -475,8 +472,13 @@ give a file and its old and new contents, and a diff is shown."
         (let ((end (point)))
           (skip-chars-backward " \t\n" content)
           (delete-region (point) end))
-        (when (= (point) content)
-          (delete-region start (point)))))))
+        (if (= (point) content)
+            (delete-region start (point))
+          (when (eq (plist-get item :type) 'markdown)
+            ;; Rendered when displayed.  See `egent--fontify-region'.
+            (put-text-property content (point) 'egent-markdown
+                               (cons (copy-marker content)
+                                     (point-marker)))))))))
 
 (defun -status-string (status)
   "Return a short indicator for the tool call STATUS, followed by a space.
@@ -493,9 +495,7 @@ Return nil if STATUS is nil or unknown."
         (start (point)))
     (pcase (-block-type block)
       ('message
-       (insert (plist-get data :text))
-       (unless (-block-streaming block)
-         (-render-markdown start (point))))
+       (insert (plist-get data :text)))
       ('thought
        (-insert-toggle block)
        (-insert-label "Thinking")
@@ -569,7 +569,7 @@ there is no such block."
   (when-let* ((block (-last-block))
               ((-block-streaming block)))
     (setf (-block-streaming block) nil)
-    (when (memq (-block-type block) '(message user))
+    (when (eq (-block-type block) 'user)
       (-redisplay-block block))))
 
 (defun -scroll-to-bottom-maybe ()
@@ -735,47 +735,174 @@ FUNCTION receives the start, end and value of the run."
         (when value (funcall function from to value))
         (setq from to)))))
 
-(defvar markdown-fontify-code-blocks-natively)
-(defvar markdown-regex-declarative-metadata)
-(defvar markdown-regex-pandoc-metadata)
-(defvar markdown-regex-yaml-metadata-border)
+(defvar-local -markdown-buffer nil
+  "The buffer that renders Markdown for this buffer, or `none'.
+It is an indirect buffer in `markdown-ts-mode' that is created when needed.
+See `egent--fontify-region'.")
 
-(defun -render-markdown (start end)
-  "Render the Markdown text between START and END in place, like Eglot does.
-Copy the region to a temporary buffer, put it in the mode chosen by
-`egent-markdown-renderer', fontify it and replace the region with the
-result.  Leave the region unchanged if there is no renderer or it fails.
-Leave point at the end of the result."
-  (let ((render (cond ((eq egent-markdown-renderer 'ignore) nil)
-                      (egent-markdown-renderer)
-                      ((fboundp 'gfm-view-mode) #'gfm-view-mode)))
-        (source (current-buffer)))
-    (when render
-      (with-temp-buffer
-        (insert-buffer-substring source start end)
-        ;; Keep the renderer from taking the start of the text for
-        ;; metadata, as `markdown-mode' does.
-        (let ((inhibit-message t)
-              (message-log-max nil)
-              (markdown-fontify-code-blocks-natively t)
-              (markdown-regex-declarative-metadata (rx unmatchable))
-              (markdown-regex-pandoc-metadata (rx unmatchable))
-              (markdown-regex-yaml-metadata-border (rx unmatchable)))
-          (ignore-errors (delay-mode-hooks (funcall render)))
-          (ignore-errors (-align-tables))
-          (font-lock-ensure))
-        (let ((inhibit-read-only t))
-          ;; Renderers hide markup with `invisible' values that mean
-          ;; something only in their own buffer.  Make them mean
-          ;; something in the session buffer.
-          (-map-property-runs 'invisible
-                              (lambda (from to _)
-                                (put-text-property from to 'invisible t))))
-        (let ((rendered (current-buffer)))
-          (with-current-buffer source
-            (goto-char start)
-            (delete-region start end)
-            (insert-buffer-substring rendered)))))))
+(defvar markdown-ts-view-mode-pre-init-hook)
+(defvar treesit-auto-install-grammar)
+(declare-function markdown-ts-view-mode "markdown-ts-mode")
+(declare-function markdown-ts-toggle-inline-images "markdown-ts-mode")
+
+(declare-function markdown-ts--code-block-ts-language "markdown-ts-mode")
+
+(defun -code-block-parser (node)
+  "Return the language of the code block NODE, and make sure it has a parser.
+This is `markdown-ts--code-block-ts-language', which also arranges for
+the fontification of code in languages without a tree-sitter mode,
+except that it creates a parser for the other languages.  Parsers of
+embedded languages in `markdown-ts-mode' are created as they are needed,
+and are local ones, but see `egent--make-markdown-buffer'."
+  (when-let* ((language (markdown-ts--code-block-ts-language node)))
+    (when (treesit-language-available-p language)
+      (treesit-parser-create language)
+      language)))
+
+(defun -make-markdown-buffer ()
+  "Create the Markdown buffer for the current buffer.
+Return nil if rendering is not possible."
+  (when (and egent-render-markdown
+             (treesit-available-p)
+             (treesit-language-available-p 'markdown)
+             (treesit-language-available-p 'markdown-inline))
+    (require 'markdown-ts-mode)
+    (let ((base (current-buffer))
+          (work (make-indirect-buffer
+                 (current-buffer)
+                 (generate-new-buffer-name
+                  (format " *egent-markdown: %s*" (buffer-name)))
+                 nil)))
+      (with-current-buffer work
+        (let ((treesit-auto-install-grammar 'never)
+              (inhibit-message t)
+              (message-log-max nil))
+          ;; The view mode hides the line breaks of hidden fence lines
+          ;; too.  Its hook would add a final newline to the text.
+          (let ((markdown-ts-view-mode-pre-init-hook nil))
+            (delay-mode-hooks (markdown-ts-view-mode)))
+          (markdown-ts-toggle-inline-images)
+          ;; Embedded parsers must not be local ones, which Emacs
+          ;; deletes as the text changes.  Emacs removes a deleted
+          ;; parser of an indirect buffer from the parser list of that
+          ;; buffer rather than from the list it shares with its base
+          ;; buffer.  Any later edit of the text, in either buffer,
+          ;; then signals an error.
+          (treesit-parser-create 'markdown-inline)
+          (setq-local treesit-range-settings
+                      (treesit-range-rules
+                       :embed 'markdown-inline
+                       :host 'markdown
+                       '((inline) @markdown-inline)
+                       :embed #'-code-block-parser
+                       :host 'markdown
+                       '((fenced_code_block
+                          (info_string (language) @language)
+                          (code_fence_content) @content))))
+          ;; Fontify only the text the base buffer asks for.
+          (setq-local font-lock-dont-widen t)
+          (add-hook 'font-lock-extend-region-functions
+                    #'-extend-region-to-inline nil t)))
+      (with-current-buffer base
+        (add-to-invisibility-spec 'markdown-ts--markup)
+        (add-hook 'kill-buffer-hook #'-kill-markdown-buffer nil t))
+      work)))
+
+(defun -extend-region-to-inline ()
+  "Extend the region to fontify to whole paragraphs, and such.
+Inline elements can span lines, such as emphasis whose opening delimiter
+is hidden only once the closing one arrives, on a later line.  This is a
+member of `font-lock-extend-region-functions' in Markdown buffers."
+  (defvar font-lock-beg)
+  (defvar font-lock-end)
+  (let ((beg font-lock-beg)
+        (end font-lock-end))
+    (when-let* ((node (treesit-node-at font-lock-beg 'markdown))
+                (inline (treesit-parent-until
+                         node (lambda (n) (equal (treesit-node-type n) "inline"))
+                         t)))
+      (setq font-lock-beg (min font-lock-beg (treesit-node-start inline))))
+    (when-let* ((node (treesit-node-at (max (point-min) (1- font-lock-end))
+                                       'markdown))
+                (inline (treesit-parent-until
+                         node (lambda (n) (equal (treesit-node-type n) "inline"))
+                         t)))
+      (setq font-lock-end (max font-lock-end (treesit-node-end inline))))
+    (or (/= beg font-lock-beg) (/= end font-lock-end))))
+
+(defun -kill-markdown-buffer ()
+  "Kill the Markdown buffer of the current buffer.
+Emacs would do this anyway, but only after other things that edit
+the buffer being killed, which the parsers of the Markdown buffer
+would then choke on."
+  (when (buffer-live-p -markdown-buffer)
+    (let ((kill-buffer-query-functions nil))
+      (kill-buffer -markdown-buffer))))
+
+(defun -markdown-buffer ()
+  "Return the buffer that renders Markdown for the current buffer.
+Create it if necessary.  Return nil if rendering is not possible."
+  (unless -markdown-buffer
+    (setq -markdown-buffer (or (-make-markdown-buffer) 'none)))
+  (and (buffer-live-p -markdown-buffer) -markdown-buffer))
+
+(defun -markdown-region-at (position)
+  "Return the start and end of the Markdown text at POSITION, as a cons.
+Return nil if there is none."
+  (or (get-text-property position 'egent-markdown)
+      (when-let* ((block (get-text-property position 'egent-block))
+                  ((eq (-block-type block) 'message)))
+        (cons (-block-start block) (-block-end block)))))
+
+(defun -fontify-region (fontify start end &rest args)
+  "Call FONTIFY with START, END and ARGS, then render Markdown there.
+FONTIFY is the original `font-lock-fontify-region-function', which this
+function advises in session buffers, so that Markdown, such as that of
+agent messages, is rendered when it is displayed, and only the displayed
+part.  Each Markdown text is rendered in the Markdown buffer, an
+indirect buffer narrowed to the text, which shares the text and so the
+text properties."
+  (pcase (apply fontify start end args)
+    (`(jit-lock-bounds ,bounds-start . ,bounds-end)
+     (setq start (min start bounds-start)
+           end (max end bounds-end))))
+  (when-let* ((work (-markdown-buffer)))
+    (let ((pos start))
+      (while (< pos end)
+        (let ((next (min (next-single-property-change pos 'egent-block nil end)
+                         (next-single-property-change pos 'egent-markdown nil end))))
+          (when-let* ((region (-markdown-region-at pos)))
+            (with-current-buffer work
+              (let ((treesit-auto-install-grammar 'never))
+                ;; The grammar misparses the end of the text, such as a
+                ;; closing code fence, without a line break after it.
+                (widen)
+                (narrow-to-region (car region)
+                                  (if (eql (char-after (cdr region)) ?\n)
+                                      (1+ (cdr region))
+                                    (cdr region)))
+                (font-lock-fontify-region pos next)
+                ;; Overlays are used for the code block background;
+                ;; those are not shared with the base buffer, so turn
+                ;; the background of code blocks into a face.
+                ;; Do this for all overlays of the text, since
+                ;; fontification extends its region, and removes faces
+                ;; there.
+                (with-silent-modifications
+                  (dolist (ov (overlays-in (car region) (cdr region)))
+                    (when (overlay-get ov 'markdown-ts-code-block)
+                      (let ((face (overlay-get ov 'face))
+                            (from (max (car region) (overlay-start ov)))
+                            (to (min (cdr region) (overlay-end ov))))
+                        (while (< from to)
+                          (let ((run-end (next-single-property-change
+                                          from 'face nil to)))
+                            (unless (memq face (ensure-list
+                                                (get-text-property from 'face)))
+                              (add-face-text-property from run-end face t))
+                            (setq from run-end))))))))))
+          (setq pos next)))))
+  `(jit-lock-bounds ,start . ,end))
 
 ;;; Frontend protocol
 
@@ -1277,6 +1404,8 @@ Prompts sent while the agent is working are queued.
   (add-to-invisibility-spec '(egent-hidden . t))
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
   (setq-local indent-line-function #'ignore)
+  (add-function :around (local 'font-lock-fontify-region-function)
+                #'-fontify-region)
   (add-hook 'completion-at-point-functions #'-completion-at-point nil t)
   (visual-line-mode 1)
   ;; As in ielm, a process provides the process mark and the

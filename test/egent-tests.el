@@ -29,7 +29,7 @@
 
 ;; Set globally: parts of the rendering happen in futur continuations,
 ;; which don't see `let' bindings.
-(setq egent-markdown-renderer 'ignore)
+(setq egent-render-markdown nil)
 
 (defun -wait (predicate &optional timeout)
   "Wait until PREDICATE returns non-nil, or fail after TIMEOUT seconds."
@@ -738,32 +738,118 @@ This handles the constructs of `egent--header-line-format', since
         (egent--update-message session "m1" 'message "Done" t)
         (should (eq (funcall hidden '(tool . "c1")) (and setting t)))))))
 
+(defun -markdown-available-p ()
+  "Return non-nil if Markdown can be rendered."
+  (and (treesit-available-p)
+       (treesit-language-available-p 'markdown)
+       (treesit-language-available-p 'markdown-inline)))
+
 (ert-deftest egent-render-markdown ()
-  ;; A region is replaced in place by its rendering; markup gets hidden.
-  (skip-unless (fboundp 'gfm-view-mode))
-  (let ((egent-markdown-renderer #'gfm-view-mode))
+  ;; Markdown is rendered by fontification, which hides markup, and
+  ;; only where it is displayed.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity nil))
     (with-temp-buffer
-      (insert "before ")
-      (let ((start (point)))
-        (insert "some **bold** text\n\n---\nnot metadata: really\n")
-        (egent--render-markdown start (point))
-        (should (= (point) (point-max)))
-        (should (equal (buffer-substring-no-properties (point-min) start)
-                       "before "))
-        (should (invisible-p (+ start 6)))
-        (should (equal (-visible-text)
-                       "before some bold text\n\n---\nnot metadata: really\n"))))))
+      (egent-session-mode)
+      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+        (egent--update-message session "m" 'message
+                               "some **bold** text\n\n---\nnot metadata: really\n" t)
+        (let* ((block (egent--last-block))
+               (start (egent--block-start block)))
+          (should-not (invisible-p (+ start 5)))
+          (font-lock-ensure start (+ start 8))
+          (should (invisible-p (+ start 5)))
+          (should (get-text-property (+ start 8) 'face))
+          (should (equal (-visible-text)
+                         "some bold text\n\n---\nnot metadata: really\n\n\n"))
+          ;; The work buffer is an indirect buffer that persists.
+          (should (eq (buffer-base-buffer egent--markdown-buffer)
+                      (current-buffer)))
+          (let ((work egent--markdown-buffer))
+            (font-lock-flush)
+            (font-lock-ensure)
+            (should (eq egent--markdown-buffer work))))))))
+
+(defun -rendering-of (block)
+  "Return the characters of BLOCK with the properties of their rendering."
+  (let (result)
+    (dolist (pos (number-sequence (egent--block-start block)
+                                  (1- (egent--block-end block))))
+      (push (list (char-after pos)
+                  (and (get-text-property pos 'invisible) t)
+                  (get-text-property pos 'face)
+                  (get-text-property pos 'display))
+            result))
+    (nreverse result)))
+
+(defun -redisplay ()
+  "Do what redisplay does for fontification in the current buffer.
+Run `pre-redisplay-functions', then fontify the text that jit-lock
+would, the text whose `fontified' property is nil."
+  (run-hook-with-args 'pre-redisplay-functions nil)
+  (let ((pos (point-min)))
+    (while (setq pos (text-property-any pos (point-max) 'fontified nil))
+      (let ((next (or (text-property-not-all pos (point-max) 'fontified nil)
+                      (point-max))))
+        (font-lock-fontify-region pos next)
+        (with-silent-modifications
+          (put-text-property pos next 'fontified t))
+        (setq pos next)))))
+
+(ert-deftest egent-render-markdown-streaming ()
+  ;; Messages are rendered as they stream in, and the result is the same
+  ;; as rendering the final text at once, including when the text ends
+  ;; without a newline.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity nil))
+    (dolist (case '(("Hi **bold** and `code`\n\n- a\n- *b*\n\n# Title"
+                     "Hi bold and code\n\n- a\n- b\n\nTitle")
+                    ;; Hidden fence lines leave no blank lines.
+                    ("Intro\n\n```\n(foo 1)\n```"
+                     "Intro\n\n(foo 1)\n")
+                    ;; The opening delimiter is hidden only once the
+                    ;; closing one arrives, on a later line.
+                    ("A **bold that\nspans lines** here"
+                     "A bold that\nspans lines here")))
+      (let ((text (car case))
+            streamed whole)
+        (with-temp-buffer
+          (egent-session-mode)
+          (let ((session (egent--acp-session-create :buffer (current-buffer))))
+            (dotimes (i (length text))
+              (egent--insert-chunk session 'message (substring text i (1+ i)))
+              (-redisplay))
+            (egent--finalize-last-block)
+            (let ((block (egent--last-block)))
+              (setq streamed (-rendering-of block))
+              (save-restriction
+                (narrow-to-region (egent--block-start block)
+                                  (egent--block-end block))
+                (should (equal (-visible-text)
+                               (cadr case)))))))
+        (with-temp-buffer
+          (egent-session-mode)
+          (let ((session (egent--acp-session-create :buffer (current-buffer))))
+            (egent--update-message session "m" 'message text t)
+            (font-lock-ensure)
+            (setq whole (-rendering-of (egent--last-block)))))
+        (should (equal streamed whole))))))
 
 (ert-deftest egent-render-markdown-disabled ()
-  (let ((egent-markdown-renderer 'ignore))
+  (let ((egent-render-markdown nil))
     (with-temp-buffer
-      (insert "a **b**")
-      (egent--render-markdown (point-min) (point))
-      (should (equal (buffer-string) "a **b**")))))
+      (egent-session-mode)
+      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+        (egent--update-message session "m" 'message "a **b**" t)
+        (font-lock-ensure)
+        (should (equal (-visible-text) "a **b**\n\n"))
+        (should (eq egent--markdown-buffer (quote none)))))))
 
 (ert-deftest egent-tool-content ()
   (skip-unless (executable-find "diff"))
-  (let ((egent-markdown-renderer 'ignore)
+  (let ((egent-render-markdown nil)
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
@@ -788,8 +874,8 @@ This handles the constructs of `egent--header-line-format', since
 
 (ert-deftest egent-collapse-keeps-markup-hidden ()
   ;; Expanding a block must not reveal markup hidden by the renderer.
-  (skip-unless (fboundp 'gfm-view-mode))
-  (let ((egent-markdown-renderer #'gfm-view-mode)
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
@@ -798,6 +884,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent--update-tool-call
          session "c1" :title title :status "completed"
          :content '((:type markdown :text "a **bold** word\nsecond **line**")))
+        (font-lock-ensure)
         (let ((block (gethash '(tool . "c1") egent--blocks)))
           (should (string-search "a bold word" (-visible-text)))
           (egent--toggle-block block)
@@ -805,6 +892,77 @@ This handles the constructs of `egent--header-line-format', since
           (egent--toggle-block block)
           (should (string-search "a bold word\nsecond line" (-visible-text)))
           (should-not (string-search "**" (-visible-text))))))))
+
+(ert-deftest egent-render-markdown-code-block-background ()
+  ;; The background of code blocks comes from an overlay in the Markdown
+  ;; buffer, which must end up as a face in the session buffer.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+        (egent--update-message session "m" 'message
+                               "Before\n\n```sh\nls -l\n```\n\nAfter" t)
+        (font-lock-ensure)
+        (let ((start (egent--block-start (egent--last-block))))
+          (goto-char start)
+          (search-forward "ls -l")
+          (should (memq 'markdown-ts-code-block-markup-hidden
+                        (ensure-list (get-text-property (match-beginning 0) 'face))))
+          (goto-char start)
+          (search-forward "Before")
+          (should-not (memq 'markdown-ts-code-block-markup-hidden
+                            (ensure-list (get-text-property (match-beginning 0) 'face))))
+          (search-forward "After")
+          (should-not (memq 'markdown-ts-code-block-markup-hidden
+                            (ensure-list (get-text-property (match-beginning 0) 'face)))))))))
+
+(ert-deftest egent-render-markdown-code-block-syntax ()
+  ;; Code in a fenced block is fontified natively, as a language without
+  ;; and as one with a tree-sitter mode, while it streams in.
+  (skip-unless (-markdown-available-p))
+  (dolist (case '(("elisp" "(defun foo () \"bar\")" font-lock-keyword-face)
+                  ("python" "def foo(): return \"bar\"" font-lock-keyword-face)))
+    (skip-unless (or (equal (car case) "elisp")
+                     (treesit-language-available-p 'python)))
+    (let ((egent-render-markdown t)
+          (egent-collapse-activity nil)
+          (text (format "Intro\n\n```%s\n%s\n```" (car case) (cadr case))))
+      (with-temp-buffer
+        (egent-session-mode)
+        (let ((session (egent--acp-session-create :buffer (current-buffer))))
+          (dotimes (i (length text))
+            (egent--insert-chunk session 'message (substring text i (1+ i)))
+            (-redisplay))
+          (goto-char (point-min))
+          (search-forward (cadr case))
+          (let ((faces (delete-dups
+                        (mapcan (lambda (pos)
+                                  (copy-sequence
+                                   (ensure-list (get-text-property pos 'face))))
+                                (number-sequence (match-beginning 0)
+                                                 (1- (match-end 0)))))))
+            (should (memq (nth 2 case) faces))
+            (should (memq 'markdown-ts-code-block-markup-hidden faces)))
+          (should-not (string-search "```" (-visible-text))))))))
+
+(ert-deftest egent-render-markdown-after-other-text ()
+  ;; The Markdown buffer is narrowed to the text last rendered, which
+  ;; must not keep the grammar from seeing the line break after the
+  ;; next text, or it misparses the closing fence at the very end.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+        (egent--update-message session "m1" 'message "Hello there." t)
+        (font-lock-ensure)
+        (egent--update-message session "m2" 'message
+                               "Intro\n\n```sh\necho hi\n```" t)
+        (font-lock-ensure)
+        (should (invisible-p (1- (egent--block-end (egent--last-block)))))))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("-" . "egent-tests--"))
