@@ -783,7 +783,8 @@ Return a futur."
                           :title (-t3-tool-title item)
                           :kind type
                           :status (-t3-tool-status (plist-get item :status))
-                          :body (propertize text 'face 'egent-activity)
+                          :content `(( :type text :text ,text
+                                       :face 'egent-activity))
                           :files (and final (-t3-visited-files session)))))))
 
 (defun -t3-show-items (session items)

@@ -710,7 +710,8 @@ This handles the constructs of `egent--header-line-format', since
     (let ((egent-collapse-activity nil)
           (session (egent--acp-session-create :buffer (current-buffer))))
       (egent--update-tool-call session "c1" :title "Run\nscript"
-                               :status "completed" :body "out")
+                               :status "completed"
+                               :content '((:type text :text "out")))
       (goto-char (point-min))
       (search-forward "Run")
       (should (equal (get-text-property (point) 'wrap-prefix) egent--block-prefix))
@@ -736,6 +737,74 @@ This handles the constructs of `egent--header-line-format', since
         (should (eq (funcall hidden '(tool . "c1")) (eq setting t)))
         (egent--update-message session "m1" 'message "Done" t)
         (should (eq (funcall hidden '(tool . "c1")) (and setting t)))))))
+
+(ert-deftest egent-render-markdown ()
+  ;; A region is replaced in place by its rendering; markup gets hidden.
+  (skip-unless (fboundp 'gfm-view-mode))
+  (let ((egent-markdown-renderer #'gfm-view-mode))
+    (with-temp-buffer
+      (insert "before ")
+      (let ((start (point)))
+        (insert "some **bold** text\n\n---\nnot metadata: really\n")
+        (egent--render-markdown start (point))
+        (should (= (point) (point-max)))
+        (should (equal (buffer-substring-no-properties (point-min) start)
+                       "before "))
+        (should (invisible-p (+ start 6)))
+        (should (equal (-visible-text)
+                       "before some bold text\n\n---\nnot metadata: really\n"))))))
+
+(ert-deftest egent-render-markdown-disabled ()
+  (let ((egent-markdown-renderer 'ignore))
+    (with-temp-buffer
+      (insert "a **b**")
+      (egent--render-markdown (point-min) (point))
+      (should (equal (buffer-string) "a **b**")))))
+
+(ert-deftest egent-tool-content ()
+  (skip-unless (executable-find "diff"))
+  (let ((egent-markdown-renderer 'ignore)
+        (egent-collapse-activity nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+        (egent--update-tool-call
+         session "c1" :title "Edit" :status "completed"
+         :content (list '(:type markdown :text "some *text*\n\n")
+                        '(:type text :text "output\n" :face shadow)
+                        '(:type diff :path "f.txt" :old "a\n" :new "b\n")
+                        '(:type text :text "")))
+        (let ((text (-visible-text)))
+          (should (string-match-p
+                   "Edit\nsome \\*text\\*\noutput\n--- f.txt\n\\+\\+\\+ f.txt\n@@ -1 \\+1 @@\n-a\n\\+b\n\n"
+                   text)))
+        (goto-char (point-min))
+        (search-forward "output")
+        (should (eq (get-text-property (1- (point)) 'font-lock-face) 'shadow))
+        (search-forward "+b")
+        (should (eq (get-text-property (1- (point)) 'font-lock-face) 'diff-added))
+        (search-backward "@@")
+        (should (eq (get-text-property (point) 'font-lock-face) 'diff-hunk-header))))))
+
+(ert-deftest egent-collapse-keeps-markup-hidden ()
+  ;; Expanding a block must not reveal markup hidden by the renderer.
+  (skip-unless (fboundp 'gfm-view-mode))
+  (let ((egent-markdown-renderer #'gfm-view-mode)
+        (egent-collapse-activity nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let* ((session (egent--acp-session-create :buffer (current-buffer)))
+             (title "Run a long title that will not fit in the first line"))
+        (egent--update-tool-call
+         session "c1" :title title :status "completed"
+         :content '((:type markdown :text "a **bold** word\nsecond **line**")))
+        (let ((block (gethash '(tool . "c1") egent--blocks)))
+          (should (string-search "a bold word" (-visible-text)))
+          (egent--toggle-block block)
+          (should-not (string-search "bold" (-visible-text)))
+          (egent--toggle-block block)
+          (should (string-search "a bold word\nsecond line" (-visible-text)))
+          (should-not (string-search "**" (-visible-text))))))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("-" . "egent-tests--"))

@@ -413,6 +413,71 @@ If FACE is non-nil, apply it to TEXT."
       (when face
         (put-text-property start (point) 'face face)))))
 
+(defun -insert-diff (path old new)
+  "Insert a diff of PATH from OLD to NEW, strings, fontified as in Diff mode.
+OLD is nil for a new file."
+  (require 'diff-mode)
+  (let ((start (point))
+        end
+        (label (cond ((null path) "file")
+                     ((file-in-directory-p path default-directory)
+                      (file-relative-name path))
+                     (t (abbreviate-file-name path)))))
+    (if (not (executable-find "diff"))
+        (insert (or new ""))
+      (let ((old-file (make-temp-file "egent-old"))
+            (new-file (make-temp-file "egent-new")))
+        (unwind-protect
+            (let ((coding-system-for-write 'utf-8))
+              (write-region (or old "") nil old-file nil 'silent)
+              (write-region (or new "") nil new-file nil 'silent)
+              (call-process "diff" nil t nil "-u"
+                            "--label" (if old label "/dev/null")
+                            "--label" label
+                            old-file new-file))
+          (delete-file old-file)
+          (delete-file new-file))))
+    (setq end (point-marker))
+    (save-excursion
+      (goto-char start)
+      (while (< (point) end)
+        (let ((face (pcase (char-after)
+                      (?+ (if (looking-at-p "\\+\\+\\+ ") 'diff-header 'diff-added))
+                      (?- (if (looking-at-p "--- ") 'diff-header 'diff-removed))
+                      (?@ 'diff-hunk-header))))
+          (when face
+            (put-text-property (point) (line-end-position) 'face face)))
+        (forward-line 1)))
+    (set-marker end nil)))
+
+(defun -insert-tool-content (items)
+  "Insert ITEMS, the details of a tool call, after its first line.
+Each item is a plist with a :type key.  For `markdown' items, :text is
+rendered as Markdown.  For `text' items, :text is shown as is, with the
+face :face if present.  For `diff' items, the keys :path, :old and :new
+give a file and its old and new contents, and a diff is shown."
+  (dolist (item items)
+    (let ((start (point)))
+      (insert "\n")
+      (let ((content (point)))
+        (pcase (plist-get item :type)
+          ('markdown
+           (insert (plist-get item :text))
+           (-render-markdown content (point)))
+          ('text
+           (insert (plist-get item :text))
+           (when-let* ((face (plist-get item :face)))
+             (put-text-property content (point) 'face face)))
+          ('diff
+           (-insert-diff (plist-get item :path)
+                         (plist-get item :old) (plist-get item :new))))
+        ;; Drop trailing whitespace, and the item if nothing is left.
+        (let ((end (point)))
+          (skip-chars-backward " \t\n" content)
+          (delete-region (point) end))
+        (when (= (point) content)
+          (delete-region start (point)))))))
+
 (defun -status-string (status)
   "Return a short indicator for the tool call STATUS, followed by a space.
 Return nil if STATUS is nil or unknown."
@@ -428,14 +493,9 @@ Return nil if STATUS is nil or unknown."
         (start (point)))
     (pcase (-block-type block)
       ('message
-       (insert
-        (if (-block-streaming block)
-            (plist-get data :text)
-          (or (plist-get data :rendered)
-              (let ((rendered (-render-markdown
-                               (string-trim (plist-get data :text)))))
-                (setf (plist-get (-block-data block) :rendered) rendered)
-                rendered)))))
+       (insert (plist-get data :text))
+       (unless (-block-streaming block)
+         (-render-markdown start (point))))
       ('thought
        (-insert-toggle block)
        (-insert-label "Thinking")
@@ -452,7 +512,7 @@ Return nil if STATUS is nil or unknown."
          (-insert-label (if (or (null title) (string-empty-p title))
                             (or (plist-get data :kind) "Tool call")
                           title))
-         (-insert-body (or (plist-get data :body) ""))))
+         (-insert-tool-content (plist-get data :content))))
       ('plan
        (-insert-toggle block)
        (-insert-label "Plan")
@@ -604,11 +664,24 @@ be collapsed, which have no toggle button at their start."
           (goto-char start)
           (insert icon)
           (delete-region (point) (+ (point) (- button-end start))))
-        (remove-list-of-text-properties start end '(invisible))
+        ;; Touch only the invisibility of collapsing, not the markup
+        ;; hidden by the Markdown renderer.
+        (save-restriction
+          (narrow-to-region start end)
+          (-map-property-runs 'invisible
+                              (lambda (from to value)
+                                (when (eq value 'egent-hidden)
+                                  (remove-text-properties
+                                   from to '(invisible nil))))))
         (when (-block-hidden block)
           (goto-char start)
           (move-to-column fill-column)
-          (put-text-property (point) end 'invisible 'egent-hidden))))))
+          (let ((from (point)))
+            (while (< from end)
+              (let ((to (next-single-property-change from 'invisible nil end)))
+                (unless (get-text-property from 'invisible)
+                  (put-text-property from to 'invisible 'egent-hidden))
+                (setq from to)))))))))
 
 (defun -set-block-hidden (block hidden)
   "Collapse BLOCK if HIDDEN, else expand it."
@@ -662,35 +735,47 @@ FUNCTION receives the start, end and value of the run."
         (when value (funcall function from to value))
         (setq from to)))))
 
-(defun -render-markdown (text)
-  "Return TEXT, Markdown, as a string with text properties, like Eglot does.
-Insert TEXT in a temporary buffer, put it in the mode chosen by
-`egent-markdown-renderer' and extract the fontified result.  Return
-TEXT unchanged if there is no renderer or it fails."
+(defvar markdown-fontify-code-blocks-natively)
+(defvar markdown-regex-declarative-metadata)
+(defvar markdown-regex-pandoc-metadata)
+(defvar markdown-regex-yaml-metadata-border)
+
+(defun -render-markdown (start end)
+  "Render the Markdown text between START and END in place, like Eglot does.
+Copy the region to a temporary buffer, put it in the mode chosen by
+`egent-markdown-renderer', fontify it and replace the region with the
+result.  Leave the region unchanged if there is no renderer or it fails.
+Leave point at the end of the result."
   (let ((render (cond ((eq egent-markdown-renderer 'ignore) nil)
                       (egent-markdown-renderer)
-                      ((fboundp 'gfm-view-mode) #'gfm-view-mode))))
-    (if (not render)
-        text
-      (condition-case nil
-          (with-temp-buffer
-            (setq-local markdown-fontify-code-blocks-natively t)
-            ;; A blank first line keeps a renderer from taking the start
-            ;; of TEXT for metadata, as `markdown-mode' does.  Trimmed below.
-            (insert "\n" text)
-            (let ((inhibit-message t) (message-log-max nil))
-              (ignore-errors (delay-mode-hooks (funcall render)))
-              (ignore-errors (-align-tables))
-              (font-lock-ensure))
-            (let ((inhibit-read-only t))
-              ;; Renderers hide markup with `invisible' values that mean
-              ;; something only in their own buffer.  Make them mean
-              ;; something in the session buffer.
-              (-map-property-runs 'invisible
-                                  (lambda (from to _)
-                                    (put-text-property from to 'invisible t))))
-            (string-trim (buffer-string)))
-        (error text)))))
+                      ((fboundp 'gfm-view-mode) #'gfm-view-mode)))
+        (source (current-buffer)))
+    (when render
+      (with-temp-buffer
+        (insert-buffer-substring source start end)
+        ;; Keep the renderer from taking the start of the text for
+        ;; metadata, as `markdown-mode' does.
+        (let ((inhibit-message t)
+              (message-log-max nil)
+              (markdown-fontify-code-blocks-natively t)
+              (markdown-regex-declarative-metadata (rx unmatchable))
+              (markdown-regex-pandoc-metadata (rx unmatchable))
+              (markdown-regex-yaml-metadata-border (rx unmatchable)))
+          (ignore-errors (delay-mode-hooks (funcall render)))
+          (ignore-errors (-align-tables))
+          (font-lock-ensure))
+        (let ((inhibit-read-only t))
+          ;; Renderers hide markup with `invisible' values that mean
+          ;; something only in their own buffer.  Make them mean
+          ;; something in the session buffer.
+          (-map-property-runs 'invisible
+                              (lambda (from to _)
+                                (put-text-property from to 'invisible t))))
+        (let ((rendered (current-buffer)))
+          (with-current-buffer source
+            (goto-char start)
+            (delete-region start end)
+            (insert-buffer-substring rendered)))))))
 
 ;;; Frontend protocol
 
@@ -780,9 +865,10 @@ TEXT the text so far.  FINAL non-nil means the message is complete."
 (defun -update-tool-call (session id &rest props)
   "Show or update the tool call with ID in SESSION's buffer.
 PROPS is a plist with keys :title, :kind, :status (a string as in ACP:
-\"pending\", \"in_progress\", \"completed\" or \"failed\"), :body,
-a string with the details to display, and :files, a list of the files
-the tool call affects.  Only the non-nil properties change.  When the
+\"pending\", \"in_progress\", \"completed\" or \"failed\"), :content,
+a list of items with the details to display (see
+`-insert-tool-content'), and :files, a list of the files the tool call
+affects.  Only the non-nil properties change.  When the
 tool call completes, unmodified buffers visiting its files are
 reverted."
   (-with-session session

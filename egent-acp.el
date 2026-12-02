@@ -151,52 +151,23 @@ OPTIONS is a list of values, or of groups of values."
 
 ;;; Tool calls
 
-(defun -acp-diff-string (path old new)
-  "Return a diff of PATH from OLD to NEW, strings, fontified as in Diff mode.
-OLD is nil for a new file."
-  (require 'diff-mode)
-  (let ((label (cond ((null path) "file")
-                     ((file-in-directory-p path default-directory)
-                      (file-relative-name path))
-                     (t (abbreviate-file-name path)))))
-    (with-temp-buffer
-      (if (not (executable-find "diff"))
-          (insert (or new ""))
-        (let ((old-file (make-temp-file "egent-old"))
-              (new-file (make-temp-file "egent-new")))
-          (unwind-protect
-              (let ((coding-system-for-write 'utf-8))
-                (write-region (or old "") nil old-file nil 'silent)
-                (write-region (or new "") nil new-file nil 'silent)
-                (call-process "diff" nil t nil "-u"
-                            "--label" (if old label "/dev/null")
-                            "--label" label
-                              old-file new-file))
-            (delete-file old-file)
-            (delete-file new-file))))
-      (goto-char (point-min))
-      (while (not (eobp))
-        (let ((face (pcase (char-after)
-                      (?+ (if (looking-at-p "\\+\\+\\+ ") 'diff-header 'diff-added))
-                      (?- (if (looking-at-p "--- ") 'diff-header 'diff-removed))
-                      (?@ 'diff-hunk-header))))
-          (when face
-            (put-text-property (point) (line-end-position) 'face face)))
-        (forward-line 1))
-      (string-trim-right (buffer-string)))))
-
-(defun -acp-tool-call-body (state)
-  "Return the details to show of the tool call with STATE."
-  (let ((parts nil))
+(defun -acp-tool-call-content (state)
+  "Return the details to show of the tool call with STATE.
+The result is a list of items, as in `egent--update-tool-call'."
+  (let ((items nil))
     (seq-doseq (item (alist-get 'content state))
       (let-alist item
         (pcase .type
-          ("content" (push (-render-markdown (-acp-content-text .content)) parts))
-          ("diff" (push (-acp-diff-string .path .oldText .newText) parts))
+          ("content"
+           (push (list :type 'markdown :text (-acp-content-text .content))
+                 items))
+          ("diff"
+           (push (list :type 'diff :path .path :old .oldText :new .newText)
+                 items))
           ("terminal"
            (when-let* ((output (alist-get 'egent-terminal-output state)))
-             (push (string-trim-right output) parts))))))
-    (string-join (nreverse (delete "" parts)) "\n")))
+             (push (list :type 'text :text output) items))))))
+    (nreverse items)))
 
 (defun -acp-update-tool-call (session update)
   "Merge UPDATE, an ACP tool call or tool call update, into SESSION's state.
@@ -225,8 +196,8 @@ Then show the tool call.  Return the tool call id."
                          :kind .kind
                          :status .status
                          :files (-acp-tool-call-files state)
-                         :body (when body-changed
-                                 (-acp-tool-call-body state))))
+                         :content (when body-changed
+                                    (-acp-tool-call-content state))))
     id))
 
 (defun -acp-tool-call-files (state)
