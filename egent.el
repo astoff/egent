@@ -35,7 +35,7 @@
 ;;   pi-acp, codex-acp or gemini.
 ;; - `egent-t3' drives threads of a T3 Code server.
 ;;
-;; Entry points: `egent-session' starts a session,
+;; Entry points: `egent-find-session' starts a session,
 ;; `egent-pop-to-session' shows the session of the current project and
 ;; `egent-list-sessions' lists the sessions.
 ;;
@@ -92,7 +92,7 @@ The customization interface offers ready-made PLISTs for some agents."
 (defcustom egent-current-provider nil
   "Name of the provider to use, or a list of names, or nil for all.
 The names are keys of `egent-providers'.  Commands that work with one
-provider, such as `egent-session', use the first one; commands that
+provider, such as `egent-find-session', use the first one; commands that
 work with several, such as `egent-list-sessions', use all of them.
 This can be set as a file or directory local variable.  Buffers
 created by Egent inherit the value of the buffer they are created
@@ -1362,7 +1362,7 @@ DIRECTORY as arguments."
                    provider directory)))
 
 (defvar -session-history nil
-  "Minibuffer history of the sessions chosen with `egent-session'.")
+  "Minibuffer history of the sessions chosen with `egent-find-session'.")
 
 (defun -saved-session-time (saved)
   "Return the time of the last update of STORED, a saved session, or nil."
@@ -1444,7 +1444,7 @@ the longest candidate, rounded up to a multiple of 10, and at least 20."
   "Return the sessions saved by PROVIDER in DIRECTORY, waiting for them.
 The result is as for `egent--provider-sessions', or nil if listing the
 sessions fails.  A result at most a few seconds old is reused, so that
-`egent-session' lists the sessions only once when it offers them for
+`egent-find-session' lists the sessions only once when it offers them for
 completion and then looks up the chosen one."
   (let ((key (cons provider
                    (file-name-as-directory (expand-file-name directory)))))
@@ -1467,7 +1467,7 @@ completion and then looks up the chosen one."
          sessions)))))
 
 ;;;###autoload
-(defun egent-session (provider directory &optional name)
+(defun egent-find-session (provider directory &optional name)
   "Start a session with PROVIDER working in DIRECTORY and show its buffer.
 NAME is the id or title of a session saved by PROVIDER, which is then
 resumed, or else the title of the new session.  If NAME is nil or

@@ -410,7 +410,7 @@ This handles the constructs of `egent--header-line-format', since
               (setq-local egent-current-provider current)
               (setq-local default-directory root)
               (let ((current-prefix-arg prefix))
-                (setq args (cadr (interactive-form #'egent-session)))
+                (setq args (cadr (interactive-form #'egent-find-session)))
                 (setq args (eval args t))))
             (should (equal (reverse prompts)
                            (mapcar (lambda (p) (car (split-string p " (\\|:")))
@@ -527,7 +527,7 @@ This handles the constructs of `egent--header-line-format', since
                          ("" nil nil)
                          (nil nil nil)))
           (let* ((buffer (save-window-excursion
-                           (egent-session 'fake temporary-file-directory name)))
+                           (egent-find-session 'fake temporary-file-directory name)))
                  (-session (buffer-local-value 'egent--session buffer)))
             (unwind-protect
                 (progn
