@@ -147,6 +147,10 @@ for `markdown' and `markdown-inline'.  Messages are shown as plain text
 if the grammars are missing."
   :type 'boolean)
 
+(defgroup egent-faces nil
+  "Faces used by Egent."
+  :group 'egent)
+
 (defface egent-activity '((t :inherit shadow))
   "Face for tool calls, plans and other activity in session buffers.")
 
@@ -161,6 +165,10 @@ if the grammars are missing."
 
 (defface egent-permission '((t :inherit warning))
   "Face for permission requests.")
+
+(defgroup egent-icons nil
+  "Icons used by Egent."
+  :group 'egent)
 
 (define-icon egent-open nil
   '((image "outline-open.svg" "outline-open.pbm" :height (0.8 . em))
