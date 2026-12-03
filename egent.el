@@ -334,6 +334,10 @@ Return a futur that completes when the mode is set.")
   "Set the config option of SESSION with OPTION-ID to VALUE.
 Return a futur that completes when the option is set.")
 
+(cl-defgeneric -session-rename (session title)
+  "Set the title of SESSION to TITLE, a string.
+Return a futur that completes when the title is set.")
+
 (cl-defgeneric -session-close (session)
   "Terminate SESSION and release its resources."
   (ignore session))
@@ -1350,6 +1354,7 @@ To be used as :filter property of a menu item."
   "C-c C-c" #'egent-cancel
   "C-c C-a" #'egent-answer
   "C-c C-s" #'egent-set-option
+  "C-c C-r" #'egent-rename-session
   "C-c C-k" #'egent-quit)
 
 (define-derived-mode egent-session-mode comint-mode "Egent"
@@ -1983,13 +1988,31 @@ If the session at point is saved, resume it in a new buffer."
   (kill-buffer (-session-menu-open-buffer))
   (-session-menu-print))
 
+(defun egent-rename-session (session title)
+  "Rename SESSION to TITLE.
+Interactively, rename the session at point in a session list, or the
+session of the current session buffer."
+  (interactive
+   (let ((session (cond
+                   ((derived-mode-p 'egent-session-menu-mode)
+                    (buffer-local-value '-session (-session-menu-open-buffer)))
+                   ((derived-mode-p 'egent-session-mode) -session)
+                   (t (user-error "Not in a session or session list")))))
+     (list session
+           (read-string "Rename session to: "
+                        nil nil (-session-title session)))))
+  (-report-failure session
+                   (-futur-call #'-session-rename session title)
+                   "Renaming the session"))
+
 (defvar-keymap egent-session-menu-mode-map
   :doc "Keymap for `egent-session-menu-mode'."
   "RET" #'egent-session-menu-visit
   "o" #'egent-session-menu-display
   "C-o" #'egent-session-menu-display
   "k" #'egent-session-menu-quit-session
-  "D" #'egent-session-menu-kill-buffer)
+  "D" #'egent-session-menu-kill-buffer
+  "R" #'egent-rename-session)
 
 (define-derived-mode egent-session-menu-mode tabulated-list-mode
   "Egent Sessions"

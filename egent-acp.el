@@ -378,8 +378,22 @@ Return a futur that completes when done."
                                 (egent--session-set-option session (car option) (cdr option))))))
     futur))
 
+;; acp.el has no constructor for this request.
+(defun -set-title (session title)
+  "Tell the agent of SESSION that its title is TITLE, a string.
+Return a futur of the response.  Signal a `user-error' if the agent
+doesn't support setting titles."
+  (unless (let-alist (-session-capabilities session)
+            (assq 'title .sessionCapabilities))
+    (user-error "This agent can't set session titles"))
+  (-request session
+            `((:method . "session/set_title")
+              (:params . ((sessionId . ,(egent--session-id session))
+                          (title . ,title))))))
+
 (cl-defmethod egent--session-start ((session -session))
-  (let ((default-directory (egent--session-directory session)))
+  (let ((default-directory (egent--session-directory session))
+        (title (egent--session-title session)))
     (setf (-session-client session) (-make-client session))
     (let ((initialized (-request
                         session
@@ -395,7 +409,8 @@ Return a futur that completes when done."
       (futur-let* ((init <- initialized)
                    (_ (setf (-session-capabilities session)
                             (alist-get 'agentCapabilities init)))
-                   (new <- (if (egent--session-id session)
+                   (resuming (and (egent--session-id session) t))
+                   (new <- (if resuming
                                (-load session)
                              (-request
                               session
@@ -405,6 +420,11 @@ Return a futur that completes when done."
                         (setf (egent--session-id session)
                               (alist-get 'sessionId new))))
                    (_ (-update-session-state session new))
+                   (_ <- (if (and (not resuming) title
+                                  (let-alist (-session-capabilities session)
+                                    (assq 'title .sessionCapabilities)))
+                             (egent--session-rename session title)
+                           (futur-done nil)))
                    (_ <- (-configure session)))
         t))))
 
@@ -491,6 +511,10 @@ futur of the response."
     (let ((option (or (egent--option session "mode")
                       (error "This agent has no modes"))))
       (egent--session-set-option session (plist-get option :id) mode-id))))
+
+(cl-defmethod egent--session-rename ((session -session) title)
+  (futur-let* ((_ <- (-set-title session title)))
+    (egent--update-info session :title title)))
 
 (cl-defmethod egent--session-set-option ((session -session) option-id value)
   (futur-let* ((result <- (-request session
