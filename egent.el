@@ -376,19 +376,6 @@ lines of the block.")
   "TAB" #'egent-toggle-block
   "RET" #'egent-toggle-block)
 
-(defun -freeze-faces (start end)
-  "Turn the `face' properties between START and END into `font-lock-face'.
-Font lock removes `face' when it refontifies the session buffer, but
-leaves `font-lock-face' alone.  This lets blocks be rendered with plain
-`face' properties."
-  (let ((from start))
-    (while (< from end)
-      (let ((to (next-single-property-change from 'face nil end)))
-        (when-let* ((face (get-text-property from 'face)))
-          (put-text-property from to 'font-lock-face face))
-        (setq from to)))
-    (remove-text-properties start end '(face nil))))
-
 (defun -insert-toggle (block)
   "Insert the button that collapses or expands BLOCK, and a space."
   (insert (propertize (buttonize (icon-string 'egent-open) #'-toggle-block block)
@@ -550,8 +537,7 @@ Return nil if STATUS is nil or unknown."
       (add-text-properties (1+ start) (point)
                            `(wrap-prefix ,-block-prefix
                              line-prefix ,-block-prefix)))
-    (add-text-properties start (point) `(field output egent-block ,block))
-    (-freeze-faces start (point))))
+    (add-text-properties start (point) `(field output egent-block ,block))))
 
 (defun -block-before (position)
   "Return the block that ends right before the separator before POSITION.
@@ -633,7 +619,6 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
       (goto-char end)
       (insert string)
       (add-text-properties end (point) `(field output egent-block ,block))
-      (-freeze-faces end (point))
       (when (-block-hidden block)
         (put-text-property end (point) 'invisible 'egent-hidden))
       (set-marker end (point)))
@@ -737,23 +722,20 @@ FUNCTION receives the start, end and value of the run."
 
 (defvar-local -markdown-buffer nil
   "The buffer that renders Markdown for this buffer, or `none'.
-It is an indirect buffer in `markdown-ts-mode' that is created when needed.
-See `egent--fontify-region'.")
+It is an indirect buffer in `markdown-ts-view-mode' that is created when
+needed.  See `egent--fontify-region'.")
 
 (defvar markdown-ts-view-mode-pre-init-hook)
 (defvar treesit-auto-install-grammar)
 (declare-function markdown-ts-view-mode "markdown-ts-mode")
-(declare-function markdown-ts-toggle-inline-images "markdown-ts-mode")
-
 (declare-function markdown-ts--code-block-ts-language "markdown-ts-mode")
 
 (defun -code-block-parser (node)
   "Return the language of the code block NODE, and make sure it has a parser.
 This is `markdown-ts--code-block-ts-language', which also arranges for
 the fontification of code in languages without a tree-sitter mode,
-except that it creates a parser for the other languages.  Parsers of
-embedded languages in `markdown-ts-mode' are created as they are needed,
-and are local ones, but see `egent--make-markdown-buffer'."
+except that it creates the parser of the language here, since embedded
+parsers are not local ones.  See `egent--make-markdown-buffer'."
   (when-let* ((language (markdown-ts--code-block-ts-language node)))
     (when (treesit-language-available-p language)
       (treesit-parser-create language)
@@ -774,14 +756,11 @@ Return nil if rendering is not possible."
                   (format " *egent-markdown: %s*" (buffer-name)))
                  nil)))
       (with-current-buffer work
-        (let ((treesit-auto-install-grammar 'never)
-              (inhibit-message t)
-              (message-log-max nil))
+        (let ((treesit-auto-install-grammar 'never))
           ;; The view mode hides the line breaks of hidden fence lines
           ;; too.  Its hook would add a final newline to the text.
           (let ((markdown-ts-view-mode-pre-init-hook nil))
             (delay-mode-hooks (markdown-ts-view-mode)))
-          (markdown-ts-toggle-inline-images)
           ;; Embedded parsers must not be local ones, which Emacs
           ;; deletes as the text changes.  Emacs removes a deleted
           ;; parser of an indirect buffer from the parser list of that
@@ -804,40 +783,32 @@ Return nil if rendering is not possible."
           (add-hook 'font-lock-extend-region-functions
                     #'-extend-region-to-inline nil t)))
       (with-current-buffer base
-        (add-to-invisibility-spec 'markdown-ts--markup)
-        (add-hook 'kill-buffer-hook #'-kill-markdown-buffer nil t))
+        (add-to-invisibility-spec 'markdown-ts--markup))
       work)))
 
+(defun -inline-bounds (position)
+  "Return the start and end of the inline element at POSITION, as a cons.
+Return nil if there is none.  This is for Markdown buffers."
+  (when-let* ((node (treesit-node-at position 'markdown))
+              (inline (treesit-parent-until
+                       node (lambda (n) (equal (treesit-node-type n) "inline"))
+                       t)))
+    (cons (treesit-node-start inline) (treesit-node-end inline))))
+
 (defun -extend-region-to-inline ()
-  "Extend the region to fontify to whole paragraphs, and such.
-Inline elements can span lines, such as emphasis whose opening delimiter
-is hidden only once the closing one arrives, on a later line.  This is a
-member of `font-lock-extend-region-functions' in Markdown buffers."
+  "Extend the region to fontify to whole inline elements.
+These can span lines, such as emphasis whose opening delimiter is hidden
+only once the closing one arrives, on a later line.  This is a member of
+`font-lock-extend-region-functions' in Markdown buffers."
   (defvar font-lock-beg)
   (defvar font-lock-end)
   (let ((beg font-lock-beg)
         (end font-lock-end))
-    (when-let* ((node (treesit-node-at font-lock-beg 'markdown))
-                (inline (treesit-parent-until
-                         node (lambda (n) (equal (treesit-node-type n) "inline"))
-                         t)))
-      (setq font-lock-beg (min font-lock-beg (treesit-node-start inline))))
-    (when-let* ((node (treesit-node-at (max (point-min) (1- font-lock-end))
-                                       'markdown))
-                (inline (treesit-parent-until
-                         node (lambda (n) (equal (treesit-node-type n) "inline"))
-                         t)))
-      (setq font-lock-end (max font-lock-end (treesit-node-end inline))))
+    (when-let* ((bounds (-inline-bounds font-lock-beg)))
+      (setq font-lock-beg (min font-lock-beg (car bounds))))
+    (when-let* ((bounds (-inline-bounds (max (point-min) (1- font-lock-end)))))
+      (setq font-lock-end (max font-lock-end (cdr bounds))))
     (or (/= beg font-lock-beg) (/= end font-lock-end))))
-
-(defun -kill-markdown-buffer ()
-  "Kill the Markdown buffer of the current buffer.
-Emacs would do this anyway, but only after other things that edit
-the buffer being killed, which the parsers of the Markdown buffer
-would then choke on."
-  (when (buffer-live-p -markdown-buffer)
-    (let ((kill-buffer-query-functions nil))
-      (kill-buffer -markdown-buffer))))
 
 (defun -markdown-buffer ()
   "Return the buffer that renders Markdown for the current buffer.
@@ -854,18 +825,13 @@ Return nil if there is none."
                   ((eq (-block-type block) 'message)))
         (cons (-block-start block) (-block-end block)))))
 
-(defun -fontify-region (fontify start end &rest args)
-  "Call FONTIFY with START, END and ARGS, then render Markdown there.
-FONTIFY is the original `font-lock-fontify-region-function', which this
-function advises in session buffers, so that Markdown, such as that of
-agent messages, is rendered when it is displayed, and only the displayed
-part.  Each Markdown text is rendered in the Markdown buffer, an
-indirect buffer narrowed to the text, which shares the text and so the
-text properties."
-  (pcase (apply fontify start end args)
-    (`(jit-lock-bounds ,bounds-start . ,bounds-end)
-     (setq start (min start bounds-start)
-           end (max end bounds-end))))
+(defun -fontify-region (start end)
+  "Render the Markdown between START and END.
+This is a function of `jit-lock-functions' in session buffers, so
+Markdown, such as that of agent messages, is rendered when it is
+displayed, and only the displayed part.  Each Markdown text is rendered
+in the Markdown buffer, an indirect buffer narrowed to the text, which
+shares the text and so the text properties."
   (when-let* ((work (-markdown-buffer)))
     (let ((pos start))
       (while (< pos end)
@@ -875,12 +841,10 @@ text properties."
             (with-current-buffer work
               (let ((treesit-auto-install-grammar 'never))
                 ;; The grammar misparses the end of the text, such as a
-                ;; closing code fence, without a line break after it.
+                ;; closing code fence, without a line break after it,
+                ;; which is the next character.
                 (widen)
-                (narrow-to-region (car region)
-                                  (if (eql (char-after (cdr region)) ?\n)
-                                      (1+ (cdr region))
-                                    (cdr region)))
+                (narrow-to-region (car region) (min (1+ (cdr region)) (point-max)))
                 (font-lock-fontify-region pos next)
                 ;; Overlays are used for the code block background;
                 ;; those are not shared with the base buffer, so turn
@@ -902,7 +866,7 @@ text properties."
                               (add-face-text-property from run-end face t))
                             (setq from run-end))))))))))
           (setq pos next)))))
-  `(jit-lock-bounds ,start . ,end))
+  nil)
 
 ;;; Frontend protocol
 
@@ -1225,7 +1189,6 @@ Signal an error if the visiting buffer has unsaved changes."
       (save-excursion
         (goto-char start)
         (insert (-prompt-string))
-        (-freeze-faces start (point))
         (delete-region (point) (+ (point) old-length))
         (set-marker -output-marker start)
         (set-marker end (point))))))
@@ -1240,7 +1203,6 @@ right before the prompt."
       (goto-char (point-max))
       (let ((start (point)))
         (insert (-prompt-string))
-        (-freeze-faces start (point))
         (set-marker -output-marker start)
         (set-marker (process-mark proc) (point))))))
 
@@ -1404,8 +1366,12 @@ Prompts sent while the agent is working are queued.
   (add-to-invisibility-spec '(egent-hidden . t))
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
   (setq-local indent-line-function #'ignore)
-  (add-function :around (local 'font-lock-fontify-region-function)
-                #'-fontify-region)
+  ;; Font lock never fontifies session buffers, since it would remove the
+  ;; `face' properties we put on blocks.  Markdown is rendered when it is
+  ;; displayed, by a function we register with jit-lock.
+  (setq-local font-lock-defaults nil
+              jit-lock-contextually nil)
+  (jit-lock-register #'-fontify-region)
   (add-hook 'completion-at-point-functions #'-completion-at-point nil t)
   (visual-line-mode 1)
   ;; As in ielm, a process provides the process mark and the

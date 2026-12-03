@@ -316,7 +316,7 @@ This handles the constructs of `egent--header-line-format', since
       ;; The current prompt changes, with its face; old ones don't.
       (should (string-suffix-p "\nSome title> " (buffer-string)))
       (should (= 1 (how-many "^Some title> " (point-min) (point-max))))
-      (should (eq (get-text-property (- (point-max) 2) 'font-lock-face) 'bold))
+      (should (eq (get-text-property (- (point-max) 2) 'face) 'bold))
       (should (string-match-p "^(untitled)> hello$" (-visible-text)))
       ;; Typing goes after the new prompt, and RET on an old prompt
       ;; line takes its input.
@@ -758,7 +758,7 @@ This handles the constructs of `egent--header-line-format', since
         (let* ((block (egent--last-block))
                (start (egent--block-start block)))
           (should-not (invisible-p (+ start 5)))
-          (font-lock-ensure start (+ start 8))
+          (jit-lock-fontify-now start (+ start 8))
           (should (invisible-p (+ start 5)))
           (should (get-text-property (+ start 8) 'face))
           (should (equal (-visible-text)
@@ -767,8 +767,8 @@ This handles the constructs of `egent--header-line-format', since
           (should (eq (buffer-base-buffer egent--markdown-buffer)
                       (current-buffer)))
           (let ((work egent--markdown-buffer))
-            (font-lock-flush)
-            (font-lock-ensure)
+            (jit-lock-refontify)
+            (jit-lock-fontify-now)
             (should (eq egent--markdown-buffer work))))))))
 
 (defun -rendering-of (block)
@@ -784,18 +784,8 @@ This handles the constructs of `egent--header-line-format', since
     (nreverse result)))
 
 (defun -redisplay ()
-  "Do what redisplay does for fontification in the current buffer.
-Run `pre-redisplay-functions', then fontify the text that jit-lock
-would, the text whose `fontified' property is nil."
-  (run-hook-with-args 'pre-redisplay-functions nil)
-  (let ((pos (point-min)))
-    (while (setq pos (text-property-any pos (point-max) 'fontified nil))
-      (let ((next (or (text-property-not-all pos (point-max) 'fontified nil)
-                      (point-max))))
-        (font-lock-fontify-region pos next)
-        (with-silent-modifications
-          (put-text-property pos next 'fontified t))
-        (setq pos next)))))
+  "Do what redisplay does for fontification in the current buffer."
+  (jit-lock-fontify-now))
 
 (ert-deftest egent-render-markdown-streaming ()
   ;; Messages are rendered as they stream in, and the result is the same
@@ -833,7 +823,7 @@ would, the text whose `fontified' property is nil."
           (egent-session-mode)
           (let ((session (egent--acp-session-create :buffer (current-buffer))))
             (egent--update-message session "m" 'message text t)
-            (font-lock-ensure)
+            (jit-lock-fontify-now)
             (setq whole (-rendering-of (egent--last-block)))))
         (should (equal streamed whole))))))
 
@@ -843,7 +833,7 @@ would, the text whose `fontified' property is nil."
       (egent-session-mode)
       (let ((session (egent--acp-session-create :buffer (current-buffer))))
         (egent--update-message session "m" 'message "a **b**" t)
-        (font-lock-ensure)
+        (jit-lock-fontify-now)
         (should (equal (-visible-text) "a **b**\n\n"))
         (should (eq egent--markdown-buffer (quote none)))))))
 
@@ -866,11 +856,11 @@ would, the text whose `fontified' property is nil."
                    text)))
         (goto-char (point-min))
         (search-forward "output")
-        (should (eq (get-text-property (1- (point)) 'font-lock-face) 'shadow))
+        (should (eq (get-text-property (1- (point)) 'face) 'shadow))
         (search-forward "+b")
-        (should (eq (get-text-property (1- (point)) 'font-lock-face) 'diff-added))
+        (should (eq (get-text-property (1- (point)) 'face) 'diff-added))
         (search-backward "@@")
-        (should (eq (get-text-property (point) 'font-lock-face) 'diff-hunk-header))))))
+        (should (eq (get-text-property (point) 'face) 'diff-hunk-header))))))
 
 (ert-deftest egent-collapse-keeps-markup-hidden ()
   ;; Expanding a block must not reveal markup hidden by the renderer.
@@ -884,7 +874,7 @@ would, the text whose `fontified' property is nil."
         (egent--update-tool-call
          session "c1" :title title :status "completed"
          :content '((:type markdown :text "a **bold** word\nsecond **line**")))
-        (font-lock-ensure)
+        (jit-lock-fontify-now)
         (let ((block (gethash '(tool . "c1") egent--blocks)))
           (should (string-search "a bold word" (-visible-text)))
           (egent--toggle-block block)
@@ -904,7 +894,7 @@ would, the text whose `fontified' property is nil."
       (let ((session (egent--acp-session-create :buffer (current-buffer))))
         (egent--update-message session "m" 'message
                                "Before\n\n```sh\nls -l\n```\n\nAfter" t)
-        (font-lock-ensure)
+        (jit-lock-fontify-now)
         (let ((start (egent--block-start (egent--last-block))))
           (goto-char start)
           (search-forward "ls -l")
@@ -958,18 +948,11 @@ would, the text whose `fontified' property is nil."
       (egent-session-mode)
       (let ((session (egent--acp-session-create :buffer (current-buffer))))
         (egent--update-message session "m1" 'message "Hello there." t)
-        (font-lock-ensure)
+        (jit-lock-fontify-now)
         (egent--update-message session "m2" 'message
                                "Intro\n\n```sh\necho hi\n```" t)
-        (font-lock-ensure)
+        (jit-lock-fontify-now)
         (should (invisible-p (1- (egent--block-end (egent--last-block)))))))))
-
-;; Local Variables:
-;; read-symbol-shorthands: (("-" . "egent-tests--"))
-;; End:
-
-(provide 'egent-tests)
-;;; egent-tests.el ends here
 
 (ert-deftest egent-saved-session-table ()
   (let* ((table (egent--saved-session-table
@@ -995,3 +978,11 @@ would, the text whose `fontified' property is nil."
     ;; Without time and directory, only the provider is left.
     (should (equal (string-trim (substring-no-properties (funcall annotate "b")))
                    "fake"))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("-" . "egent-tests--"))
+;; End:
+
+(provide 'egent-tests)
+;;; egent-tests.el ends here
+
