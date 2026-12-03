@@ -118,7 +118,7 @@ This handles the constructs of `egent--header-line-format', since
       (should (string-match-p "model: Fast" header))
       ;; The prompt comes last.
       (should (string-suffix-p "\nfake> " (buffer-string)))
-      (should (equal (egent--acp-session-auth-status -session)
+      (should (equal (egent-acp--session-auth-status -session)
                      '((state . "authenticated")
                        (accounts . [((label . "Fake account")
                                      (active . t))])))))))
@@ -565,7 +565,7 @@ This handles the constructs of `egent--header-line-format', since
                     (egent-session-mode)
                     (setq default-directory directory
                           egent--session
-                          (egent--acp-session-create
+                          (egent-acp--session-create
                            :buffer (current-buffer) :provider (list provider)
                            :id (symbol-name provider))))))
               ;; 1. Everything.
@@ -662,7 +662,7 @@ This handles the constructs of `egent--header-line-format', since
             (egent-session-mode)
             (setq default-directory temporary-file-directory)
             (let* ((window (selected-window))
-                   (session (egent--acp-session-create
+                   (session (egent-acp--session-create
                              :buffer buffer :provider (list 'fake)))
                    (row (lambda ()
                           (count-screen-lines (window-start window) (point) t window)))
@@ -692,7 +692,7 @@ This handles the constructs of `egent--header-line-format', since
       (egent-session-mode)
       (setq fill-column 30)
       (let ((egent-collapse-activity t)
-            (session (egent--acp-session-create :buffer (current-buffer))))
+            (session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-tool-call session "c1" :title title :status "completed")
         (let ((block (gethash '(tool . "c1") egent--blocks)))
           (should (egent--block-hidden block))
@@ -708,7 +708,7 @@ This handles the constructs of `egent--header-line-format', since
   (with-temp-buffer
     (egent-session-mode)
     (let ((egent-collapse-activity nil)
-          (session (egent--acp-session-create :buffer (current-buffer))))
+          (session (egent-acp--session-create :buffer (current-buffer))))
       (egent--update-tool-call session "c1" :title "Run\nscript"
                                :status "completed"
                                :content '((:type text :text "out")))
@@ -728,7 +728,7 @@ This handles the constructs of `egent--header-line-format', since
     (with-temp-buffer
       (egent-session-mode)
       (let* ((egent-collapse-activity setting)
-             (session (egent--acp-session-create :buffer (current-buffer)))
+             (session (egent-acp--session-create :buffer (current-buffer)))
              (hidden (lambda (key) (egent--block-hidden
                                     (gethash key egent--blocks)))))
         (egent--update-message session "t1" 'thought "Hmm" t)
@@ -752,7 +752,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
-      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-message session "m" 'message
                                "some **bold** text\n\n---\nnot metadata: really\n" t)
         (let* ((block (egent--last-block))
@@ -807,7 +807,7 @@ This handles the constructs of `egent--header-line-format', since
             streamed whole)
         (with-temp-buffer
           (egent-session-mode)
-          (let ((session (egent--acp-session-create :buffer (current-buffer))))
+          (let ((session (egent-acp--session-create :buffer (current-buffer))))
             (dotimes (i (length text))
               (egent--insert-chunk session 'message (substring text i (1+ i)))
               (-redisplay))
@@ -821,7 +821,7 @@ This handles the constructs of `egent--header-line-format', since
                                (cadr case)))))))
         (with-temp-buffer
           (egent-session-mode)
-          (let ((session (egent--acp-session-create :buffer (current-buffer))))
+          (let ((session (egent-acp--session-create :buffer (current-buffer))))
             (egent--update-message session "m" 'message text t)
             (jit-lock-fontify-now)
             (setq whole (-rendering-of (egent--last-block)))))
@@ -831,7 +831,7 @@ This handles the constructs of `egent--header-line-format', since
   (let ((egent-render-markdown nil))
     (with-temp-buffer
       (egent-session-mode)
-      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-message session "m" 'message "a **b**" t)
         (jit-lock-fontify-now)
         (should (equal (-visible-text) "a **b**\n\n"))
@@ -843,7 +843,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
-      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-tool-call
          session "c1" :title "Edit" :status "completed"
          :content (list '(:type markdown :text "some *text*\n\n")
@@ -869,7 +869,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
-      (let* ((session (egent--acp-session-create :buffer (current-buffer)))
+      (let* ((session (egent-acp--session-create :buffer (current-buffer)))
              (title "Run a long title that will not fit in the first line"))
         (egent--update-tool-call
          session "c1" :title title :status "completed"
@@ -891,7 +891,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
-      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-message session "m" 'message
                                "Before\n\n```sh\nls -l\n```\n\nAfter" t)
         (jit-lock-fontify-now)
@@ -921,7 +921,7 @@ This handles the constructs of `egent--header-line-format', since
           (text (format "Intro\n\n```%s\n%s\n```" (car case) (cadr case))))
       (with-temp-buffer
         (egent-session-mode)
-        (let ((session (egent--acp-session-create :buffer (current-buffer))))
+        (let ((session (egent-acp--session-create :buffer (current-buffer))))
           (dotimes (i (length text))
             (egent--insert-chunk session 'message (substring text i (1+ i)))
             (-redisplay))
@@ -946,7 +946,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent-collapse-activity nil))
     (with-temp-buffer
       (egent-session-mode)
-      (let ((session (egent--acp-session-create :buffer (current-buffer))))
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-message session "m1" 'message "Hello there." t)
         (jit-lock-fontify-now)
         (egent--update-message session "m2" 'message

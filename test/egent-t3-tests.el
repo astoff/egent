@@ -9,7 +9,7 @@
 
 ;;; Commentary:
 
-;; These tests replace `egent--t3-call' by a scripted fake server.  The
+;; These tests replace `egent-t3--call' by a scripted fake server.  The
 ;; timeline of a run unfolds over successive reads of the thread, and
 ;; depends on the first word of the prompt:
 ;;
@@ -162,7 +162,7 @@ If ID is an existing item id, update that item."
          (-t3-script nil)
          (-t3-calls nil)
          (-t3-answers nil))
-     (cl-letf (((symbol-function 'egent--t3-call)
+     (cl-letf (((symbol-function 'egent-t3--call)
                 (lambda (name &optional args _retried)
                   (futur-new
                    (lambda (futur)
@@ -187,7 +187,7 @@ If ID is an existing item id, update that item."
     (let ((header (-header-line)))
       (should (string-match-p "mode: Default" header))
       (should (string-match-p "model: Opus" header)))
-    (should (equal (egent--t3-session-project-id -session) "project-1"))
+    (should (equal (egent-t3--session-project-id -session) "project-1"))
     ;; Disabled providers are not offered.
     (should-not (egent--option -session "provider"))))
 
@@ -220,13 +220,13 @@ If ID is an existing item id, update that item."
   (-with-t3-session
     (egent-set-option "effort" "low")
     (-wait (lambda () (equal (alist-get "effort"
-                                        (egent--t3-session-model-options -session)
+                                        (egent-t3--session-model-options -session)
                                         nil nil #'equal)
                              "low")))
     (egent-set-model "claude-haiku-5-5")
     (-wait (lambda () (string-match-p "model: Haiku" (-header-line))))
     ;; Haiku has no effort option.
-    (should-not (egent--t3-session-model-options -session))
+    (should-not (egent-t3--session-model-options -session))
     (-send "hello")
     (should (equal (plist-get (plist-get (alist-get "t3_thread_launch" -t3-calls
                                                     nil nil #'equal)

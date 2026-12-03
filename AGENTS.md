@@ -1,11 +1,12 @@
-- Emacs is installed at /home/augusto/.opt/emacs/src/emacs
-- T3 runs with `npx t3@latest`
 - Do not commit to main branch or stage things in the main branch
 - If told "review in stash", look at the latest git stash. It will contain comments and code changes for you to consider (but not directly copy to the codebase).
-
-# egent.el
-- Private symbols start with `-`.  This is expanded via the shorthand mechanism to the usual `egent--` prefix.
+- Private symbols start with `-`.  In egent.el, this is expanded via
+  the shorthand mechanism to the usual `egent--` prefix.  In an
+  extension library egent-ext.el, the `-` prefix is expanded to
+  `egent-ext--` and symbols from egent.el are referred to in full.
 - Public symbols are always written in full and have the `egent-` prefix.
+
+## Coding style
 - Instead of `(zerop (length s))`, use `string-empty-p`.
 - Prefer `pcase` over `cl-case`, `dolist` and variations over simple `cl-loop`.
 - Make sure to byte-compile code being benchmarked.
