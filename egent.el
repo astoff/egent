@@ -280,19 +280,18 @@ This is for futurs whose value is not needed, but whose failure the
 user should learn about.  The notice reads \"WHAT failed: MESSAGE\",
 so WHAT describes the operation, for example \"Setting the option\".
 If ON-ERROR is non-nil, call it with the error object after showing
-the notice, for example to clean up.  Return nil right away, without
-waiting for FUTUR."
-  (ignore
-   (futur-bind futur
-               #'ignore
-               (lambda (err)
-                 (-with-session session
-                   (-notice session
-                            (format "%s failed: %s" what
-                                    (error-message-string err))
-                            'egent-error)
-                   (when on-error (funcall on-error err)))
-                 nil))))
+the notice, for example to clean up.  Don't wait for FUTUR.  The return
+value is unspecified."
+  (futur-bind futur
+              #'ignore
+              (lambda (err)
+                (-with-session session
+                  (-notice session
+                           (format "%s failed: %s" what
+                                   (error-message-string err))
+                           'egent-error)
+                  (when on-error (funcall on-error err)))
+                nil)))
 
 ;;; Backend protocol
 
@@ -316,14 +315,14 @@ If the id of SESSION is non-nil, resume the saved session with that
 id, showing its history.  Return a futur that completes when the
 session is ready for prompts.")
 
-(cl-defgeneric -session-prompt (session text)
+(cl-defgeneric -session-send-message (session text)
   "Send the prompt TEXT, a string, to SESSION, starting a prompt turn.
 Return a futur that completes when the turn ends, with the stop reason
 as value, a string such as \"end_turn\" or \"cancelled\".")
 
 (cl-defgeneric -session-cancel (session)
   "Ask the agent of SESSION to cancel the current prompt turn.
-The futur returned by `egent--session-prompt' should then complete with
+The futur returned by `egent--session-send-message' should then complete with
 the stop reason \"cancelled\".")
 
 (cl-defgeneric -session-set-mode (session mode-id)
@@ -358,13 +357,25 @@ Return a futur that completes when the title is set.")
                (:constructor -block-make)
                (:copier nil))
   "A part of the session buffer displaying one item."
-  type        ; One of `message', `thought', `user', `tool', `plan',
-              ; `permission' or `notice'.
-  id          ; Key in `egent--blocks', or nil.
-  data        ; Plist of type-specific contents.
-  start end   ; Markers delimiting the block, without separator.
-  hidden      ; Non-nil if the details are collapsed.
-  streaming)  ; Non-nil while text is being appended.
+  (type nil :documentation "\
+One of `message', `thought', `user', `tool', `plan', `permission' or
+`notice'.")
+  (id nil :documentation "\
+Key in `egent--blocks', or nil for blocks that are never looked up
+again, such as notices and streamed chunks.")
+  (data nil :documentation "\
+Type-specific contents, an alist.")
+  (start nil :documentation "\
+Marker at the start of the block.")
+  (end nil :documentation "\
+Marker at the end of the block, without the separator.")
+  (hidden nil :documentation "\
+Non-nil if the details are collapsed.")
+  (streaming nil :documentation "\
+Non-nil while text is being appended in place,
+cf. `egent--append-to-block'.  Only blocks of type `message', `thought'
+and `user' do this, and only their :text changes.  Other blocks, such as
+tool calls, change by being rendered again, by `egent--redisplay-block'."))
 
 (defvar-local -output-marker nil
   "Marker where new blocks are inserted, right before the prompt.")
@@ -398,7 +409,8 @@ lines of the block.")
   "Insert LABEL, the rest of the first line of a collapsible block.
 LABEL gets FACE, or `egent-activity' by default, under its own faces."
   (let ((start (point)))
-    (insert (propertize label 'keymap -header-map))
+    (insert label)
+    (put-text-property start (point) 'keymap -header-map)
     (add-face-text-property start (point) (or face 'egent-activity) t)))
 
 (defun -insert-body (text &optional face)
@@ -413,39 +425,42 @@ If FACE is non-nil, apply it to TEXT."
 (defun -insert-diff (path old new)
   "Insert a diff of PATH from OLD to NEW, strings, fontified as in Diff mode.
 OLD is nil for a new file."
-  (require 'diff-mode)
-  (let ((start (point))
-        end
-        (label (cond ((null path) "file")
+  (let ((label (cond ((null path) "file")
                      ((file-in-directory-p path default-directory)
                       (file-relative-name path))
                      (t (abbreviate-file-name path)))))
     (if (not (executable-find "diff"))
         (insert (or new ""))
       (let ((old-file (make-temp-file "egent-old"))
-            (new-file (make-temp-file "egent-new")))
+            (new-file (make-temp-file "egent-new"))
+            (diff-buffer (generate-new-buffer " *egent-diff*" t))
+            from to)
         (unwind-protect
             (let ((coding-system-for-write 'utf-8))
               (write-region (or old "") nil old-file nil 'silent)
               (write-region (or new "") nil new-file nil 'silent)
-              (call-process "diff" nil t nil "-u"
-                            "--label" (if old label "/dev/null")
-                            "--label" label
-                            old-file new-file))
+              (diff-no-select old-file new-file
+                              (list "-u"
+                                    "--label" (if old label "/dev/null")
+                                    "--label" label)
+                              t diff-buffer)
+              (with-current-buffer diff-buffer
+                (font-lock-mode 1)
+                (font-lock-ensure)
+                ;; Skip the command line before the diff and the status
+                ;; line after it.
+                (goto-char (point-min))
+                (forward-line 1)
+                (setq from (point))
+                (goto-char (point-max))
+                (when (re-search-backward "^Diff finished" from t)
+                  (skip-chars-backward "\n"))
+                (setq to (point)))
+              (insert-buffer-substring diff-buffer from to)
+              (insert "\n"))
           (delete-file old-file)
-          (delete-file new-file))))
-    (setq end (point-marker))
-    (save-excursion
-      (goto-char start)
-      (while (< (point) end)
-        (let ((face (pcase (char-after)
-                      (?+ (if (looking-at-p "\\+\\+\\+ ") 'diff-header 'diff-added))
-                      (?- (if (looking-at-p "--- ") 'diff-header 'diff-removed))
-                      (?@ 'diff-hunk-header))))
-          (when face
-            (put-text-property (point) (line-end-position) 'face face)))
-        (forward-line 1)))
-    (set-marker end nil)))
+          (delete-file new-file)
+          (kill-buffer diff-buffer))))))
 
 (defun -insert-tool-content (items)
   "Insert ITEMS, the details of a tool call, after its first line.
@@ -490,60 +505,58 @@ Return nil if STATUS is nil or unknown."
 
 (defun -insert-block (block)
   "Insert the text displaying BLOCK at point."
-  (let ((data (-block-data block))
-        (start (point)))
-    (pcase (-block-type block)
-      ('message
-       (insert (plist-get data :text)))
-      ('thought
-       (-insert-toggle block)
-       (-insert-label "Thinking")
-       (-insert-body (plist-get data :text) 'egent-thought))
-      ('user
-       (insert (-prompt-string)
-               (propertize (string-trim-right (plist-get data :text))
-                           'face 'comint-highlight-input)))
-      ('tool
-       (let ((title (plist-get data :title)))
+  (let ((start (point)))
+    (let-alist (-block-data block)
+      (pcase (-block-type block)
+        ('message
+         (insert .text))
+        ('thought
          (-insert-toggle block)
-         (when-let* ((status (-status-string (plist-get data :status))))
+         (-insert-label "Thinking")
+         (-insert-body .text 'egent-thought))
+        ('user
+         (insert (-prompt-string)
+                 (propertize (string-trim-right .text)
+                             'face 'comint-highlight-input)))
+        ('tool
+         (-insert-toggle block)
+         (when-let* ((status (-status-string .status)))
            (insert status))
-         (-insert-label (if (or (null title) (string-empty-p title))
-                            (or (plist-get data :kind) "Tool call")
-                          title))
-         (-insert-tool-content (plist-get data :content))))
-      ('plan
-       (-insert-toggle block)
-       (-insert-label "Plan")
-       (-insert-body (mapconcat
-                      (lambda (entry)
-                        (concat (pcase (plist-get entry :status)
-                                  ("completed" "[x] ")
-                                  ("in_progress" "[-] ")
-                                  (_ "[ ] "))
-                                (plist-get entry :content)))
-                      (plist-get data :entries)
-                      "\n")
-                     'egent-activity))
-      ('permission
-       (insert (propertize (concat "Permission requested: " (plist-get data :title))
-                           'face 'egent-permission)
-               "\n")
-       (if-let* ((choice (plist-get data :choice)))
-           (insert (propertize (concat "→ " choice) 'face 'egent-activity))
-         (insert (mapconcat (lambda (option)
-                              (buttonize (concat "[" (plist-get option :name) "]")
-                                         #'-permission-button
-                                         (cons block (plist-get option :id))
-                                         (format "Answer “%s”" (plist-get option :name))))
-                            (plist-get data :options)
-                            " ")
-                 (propertize (substitute-command-keys
-                              "  (or \\<egent-session-mode-map>\\[egent-answer])")
-                             'face 'egent-activity))))
-      ('notice
-       (insert (propertize (plist-get data :text)
-                           'face (or (plist-get data :face) 'egent-notice)))))
+         (-insert-label (if (or (null .title) (string-empty-p .title))
+                            (or .kind "Tool call")
+                          .title))
+         (-insert-tool-content .content))
+        ('plan
+         (-insert-toggle block)
+         (-insert-label "Plan")
+         (-insert-body (mapconcat
+                        (lambda (entry)
+                          (concat (pcase (plist-get entry :status)
+                                    ("completed" "[x] ")
+                                    ("in_progress" "[-] ")
+                                    (_ "[ ] "))
+                                  (plist-get entry :content)))
+                        .entries
+                        "\n")
+                       'egent-activity))
+        ('permission
+         (insert (propertize (concat "Permission requested: " .title)
+                             'face 'egent-permission)
+                 "\n")
+         (if .choice
+             (insert (propertize (concat "→ " .choice) 'face 'egent-activity))
+           (insert (mapconcat (lambda (option)
+                                (buttonize (concat "[" (plist-get option :name) "]")
+                                           #'-permission-button
+                                           (cons block (plist-get option :id))
+                                           (format "Answer “%s”" (plist-get option :name))))
+                              .options
+                              " ")
+                   (propertize (substitute-command-keys
+                                "  (or \\<egent-session-mode-map>\\[egent-answer])")
+                               'face 'egent-activity))))
+        ('notice
+         (insert (propertize .text 'face (or .face 'egent-notice))))))
     (when (memq (-block-type block) '(thought tool plan permission))
       ;; Continuation lines, wrapped or not, are indented.
       (add-text-properties (1+ start) (point)
@@ -579,9 +592,10 @@ scroll such that point is on the last line."
       (with-selected-window window
         (recenter (- -1 scroll-margin))))))
 
-(defun -add-block (type data &optional id hidden streaming)
+(defun -add-block (type data &optional id streaming)
   "Insert a new block of TYPE with DATA before the prompt and return it.
-ID, HIDDEN and STREAMING are the initial values of these slots."
+ID and STREAMING are the initial values of these slots.  Thoughts and
+tool calls start collapsed if `egent-collapse-activity' is t."
   (-finalize-last-block)
   (when (and (eq egent-collapse-activity 'butlast)
              (memq type '(thought tool message)))
@@ -596,7 +610,10 @@ ID, HIDDEN and STREAMING are the initial values of these slots."
                  (not (-block-hidden activity)))
         (-set-block-hidden activity t))))
   (let ((block (-block-make :type type :id id :data data
-                            :hidden hidden :streaming streaming))
+                            :hidden (and (eq egent-collapse-activity t)
+                                         (memq type '(thought tool))
+                                         t)
+                            :streaming streaming))
         (inhibit-read-only t))
     (save-excursion
       (goto-char -output-marker)
@@ -894,7 +911,7 @@ Also update the session lists."
 (defun -notice (session text &optional face)
   "Show TEXT as a notice in SESSION's buffer, with FACE if non-nil."
   (-with-session session
-    (-add-block 'notice (list :text text :face face))
+    (-add-block 'notice `((text . ,text) (face . ,face)))
     nil))
 
 (defun -insert-chunk (session type text)
@@ -907,12 +924,9 @@ session).  Consecutive chunks of the same type are joined."
       (unless (and block
                    (eq (-block-type block) type)
                    (-block-streaming block))
-        (setq block (-add-block type (list :text "") nil
-                                (and (eq type 'thought)
-                                     (eq egent-collapse-activity t))
-                                t)))
-      (let ((old (plist-get (-block-data block) :text)))
-        (setf (plist-get (-block-data block) :text) (concat old text))
+        (setq block (-add-block type (list (cons 'text "")) nil t)))
+      (let ((old (alist-get 'text (-block-data block))))
+        (setf (alist-get 'text (-block-data block)) (concat old text))
         (-append-to-block
          block
          (if (eq type 'thought)
@@ -936,25 +950,16 @@ TEXT the text so far.  FINAL non-nil means the message is complete."
   (-with-session session
     (let ((block (gethash (cons type id) -blocks)))
       (if (not block)
-          (-add-block type (list :text text) (cons type id)
-                      (and (eq type 'thought)
-                           (eq egent-collapse-activity t))
+          (-add-block type `((text . ,text))
+                      (cons type id)
                       (not final))
         (let ((data (-block-data block)))
-          (unless (and (equal text (plist-get data :text))
+          (unless (and (equal text (alist-get 'text data))
                        (eq (not final) (-block-streaming block)))
-            (setf (-block-data block) (list :text text)
+            (setf (-block-data block) (list (cons 'text text))
                   (-block-streaming block) (not final))
             (-redisplay-block block)))))
     nil))
-
-(defun -plist-merge (plist updates)
-  "Return PLIST with the non-nil properties of UPDATES set."
-  (while updates
-    (when (cadr updates)
-      (setq plist (plist-put plist (car updates) (cadr updates))))
-    (setq updates (cddr updates)))
-  plist)
 
 (defun -revert-file-buffers (files)
   "Revert the unmodified buffers visiting FILES that changed on disk."
@@ -965,28 +970,29 @@ TEXT the text so far.  FINAL non-nil means the message is complete."
                     (verify-visited-file-modtime buffer))
           (revert-buffer t t t))))))
 
-(defun -update-tool-call (session id &rest props)
+(defun -update-tool-call (session id props)
   "Show or update the tool call with ID in SESSION's buffer.
-PROPS is a plist with keys :title, :kind, :status (a string as in ACP:
-\"pending\", \"in_progress\", \"completed\" or \"failed\"), :content,
-a list of items with the details to display (see
-`-insert-tool-content'), and :files, a list of the files the tool call
-affects.  Only the non-nil properties change.  When the
+PROPS is an alist with keys `title', `kind', `status' (a string as in
+ACP: \"pending\", \"in_progress\", \"completed\" or \"failed\"),
+`content', a list of items with the details to display (see
+`-insert-tool-content'), and `files', a list of the files the tool call
+affects.  Only the keys with non-nil values change.  When the
 tool call completes, unmodified buffers visiting its files are
 reverted."
   (-with-session session
     (let* ((block (gethash (cons 'tool id) -blocks))
-           (old-status (and block (plist-get (-block-data block) :status))))
+           (old-status (and block (alist-get 'status (-block-data block)))))
       (if block
           (progn
-            (setf (-block-data block) (-plist-merge (-block-data block) props))
+            (pcase-dolist (`(,key . ,value) props)
+              (when value
+                (setf (alist-get key (-block-data block)) value)))
             (-redisplay-block block))
-        (setq block (-add-block 'tool (-plist-merge nil props) (cons 'tool id)
-                                (eq egent-collapse-activity t))))
-      (let ((data (-block-data block)))
-        (when (and (equal (plist-get data :status) "completed")
+        (setq block (-add-block 'tool (seq-filter #'cdr props) (cons 'tool id))))
+      (let-alist (-block-data block)
+        (when (and (equal .status "completed")
                    (not (equal old-status "completed")))
-          (-revert-file-buffers (plist-get data :files)))))
+          (-revert-file-buffers .files))))
     nil))
 
 (defun -update-plan (session entries)
@@ -995,9 +1001,9 @@ Each entry is a plist with keys :content and :status, as in ACP."
   (-with-session session
     (if-let* ((block (gethash 'plan -blocks)))
         (progn
-          (setf (plist-get (-block-data block) :entries) entries)
+          (setf (alist-get 'entries (-block-data block)) entries)
           (-redisplay-block block))
-      (-add-block 'plan (list :entries entries) 'plan))
+      (-add-block 'plan (list (cons 'entries entries)) 'plan))
     nil))
 
 (defun -request-permission (session title options &optional tool-call-id)
@@ -1014,8 +1020,9 @@ was cancelled."
                               (gethash (cons 'tool tool-call-id) -blocks))))
          (-set-block-hidden tool nil))
        (let ((block (-add-block 'permission
-                                (list :title title :options options
-                                      :futur futur)
+                                `((title . ,title)
+                                  (options . ,options)
+                                  (futur . ,futur))
                                 (cons 'permission (incf -permission-count)))))
          (setq -permissions (append -permissions (list block)))
          (force-mode-line-update)
@@ -1028,13 +1035,13 @@ was cancelled."
   "Answer the permission request of BLOCK with OPTION-ID.
 OPTION-ID nil means the request was cancelled."
   (let* ((data (-block-data block))
-         (futur (plist-get data :futur)))
+         (futur (alist-get 'futur data)))
     (when (memq block -permissions)
       (setq -permissions (delq block -permissions))
-      (setf (plist-get (-block-data block) :choice)
+      (setf (alist-get 'choice (-block-data block))
             (if option-id
                 (plist-get (seq-find (lambda (o) (equal (plist-get o :id) option-id))
-                                     (plist-get data :options))
+                                     (alist-get 'options data))
                            :name)
               "Cancelled"))
       (-redisplay-block block)
@@ -1100,7 +1107,7 @@ slots of `egent--session'.  Only the given properties change."
             (-session-updated session) (let ((current-time-list nil))
                                          (current-time)))
       (-refresh session)
-      (let ((turn (-futur-call #'-session-prompt session text)))
+      (let ((turn (-futur-call #'-session-send-message session text)))
         (setf (-session-turn session) turn)
         (-report-failure session
                          (futur-bind turn
@@ -1716,9 +1723,9 @@ TEMPLATE is a function called with SESSION, or a string for
   (let* ((block (or (car -permissions)
                     (user-error "No pending permission request")))
          (data (-block-data block))
-         (options (plist-get data :options))
+         (options (alist-get 'options data))
          (names (mapcar (lambda (o) (plist-get o :name)) options))
-         (name (completing-read (format "%s: " (plist-get data :title))
+         (name (completing-read (format "%s: " (alist-get 'title data))
                                 names nil t)))
     (-resolve-permission
      block

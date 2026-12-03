@@ -780,12 +780,12 @@ Return a futur."
                           "Answering questions")))
       (type
        (egent--update-tool-call session id
-                          :title (-tool-title item)
-                          :kind type
-                          :status (-tool-status (plist-get item :status))
-                          :content `(( :type text :text ,text
-                                       :face 'egent-activity))
-                          :files (and final (-visited-files session)))))))
+                                `((title . ,(-tool-title item))
+                                  (kind . ,type)
+                                  (status . ,(-tool-status (plist-get item :status)))
+                                  (content . (( :type text :text ,text
+                                                :face 'egent-activity)))
+                                  (files . ,(and final (-visited-files session)))))))))
 
 (defun -show-items (session items)
   "Display the timeline ITEMS of SESSION that are new or changed.
@@ -1110,7 +1110,7 @@ Return a futur."
                   :options (-config-options session))
     nil))
 
-(cl-defmethod egent--session-prompt ((session -session) text)
+(cl-defmethod egent--session-send-message ((session -session) text)
   (setf (-session-run session) nil)
   (push text (-session-sent session))
   (futur-let* ((_ <- (if (egent--session-id session)

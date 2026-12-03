@@ -693,7 +693,7 @@ This handles the constructs of `egent--header-line-format', since
       (setq fill-column 30)
       (let ((egent-collapse-activity t)
             (session (egent-acp--session-create :buffer (current-buffer))))
-        (egent--update-tool-call session "c1" :title title :status "completed")
+        (egent--update-tool-call session "c1" `((title . ,title) (status . "completed")))
         (let ((block (gethash '(tool . "c1") egent--blocks)))
           (should (egent--block-hidden block))
           (should (string-search title (buffer-string)))
@@ -709,9 +709,10 @@ This handles the constructs of `egent--header-line-format', since
     (egent-session-mode)
     (let ((egent-collapse-activity nil)
           (session (egent-acp--session-create :buffer (current-buffer))))
-      (egent--update-tool-call session "c1" :title "Run\nscript"
-                               :status "completed"
-                               :content '((:type text :text "out")))
+      (egent--update-tool-call session "c1"
+                               '((title . "Run\nscript")
+                                 (status . "completed")
+                                 (content . ((:type text :text "out")))))
       (goto-char (point-min))
       (search-forward "Run")
       (should (equal (get-text-property (point) 'wrap-prefix) egent--block-prefix))
@@ -732,7 +733,7 @@ This handles the constructs of `egent--header-line-format', since
              (hidden (lambda (key) (egent--block-hidden
                                     (gethash key egent--blocks)))))
         (egent--update-message session "t1" 'thought "Hmm" t)
-        (egent--update-tool-call session "c1" :title "Read" :status "completed")
+        (egent--update-tool-call session "c1" '((title . "Read") (status . "completed")))
         (should (eq (funcall hidden '(thought . "t1")) (and setting t)))
         (should (eq (funcall hidden '(tool . "c1")) (eq setting t)))
         (egent--update-message session "m1" 'message "Done" t)
@@ -845,11 +846,12 @@ This handles the constructs of `egent--header-line-format', since
       (egent-session-mode)
       (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-tool-call
-         session "c1" :title "Edit" :status "completed"
-         :content (list '(:type markdown :text "some *text*\n\n")
-                        '(:type text :text "output\n" :face shadow)
-                        '(:type diff :path "f.txt" :old "a\n" :new "b\n")
-                        '(:type text :text "")))
+         session "c1"
+         `((title . "Edit") (status . "completed")
+           (content . ((:type markdown :text "some *text*\n\n")
+                       (:type text :text "output\n" :face shadow)
+                       (:type diff :path "f.txt" :old "a\n" :new "b\n")
+                       (:type text :text "")))))
         (let ((text (-visible-text)))
           (should (string-match-p
                    "Edit\nsome \\*text\\*\noutput\n--- f.txt\n\\+\\+\\+ f.txt\n@@ -1 \\+1 @@\n-a\n\\+b\n\n"
@@ -872,8 +874,9 @@ This handles the constructs of `egent--header-line-format', since
       (let* ((session (egent-acp--session-create :buffer (current-buffer)))
              (title "Run a long title that will not fit in the first line"))
         (egent--update-tool-call
-         session "c1" :title title :status "completed"
-         :content '((:type markdown :text "a **bold** word\nsecond **line**")))
+         session "c1"
+         `((title . ,title) (status . "completed")
+           (content . ((:type markdown :text "a **bold** word\nsecond **line**")))))
         (jit-lock-fontify-now)
         (let ((block (gethash '(tool . "c1") egent--blocks)))
           (should (string-search "a bold word" (-visible-text)))

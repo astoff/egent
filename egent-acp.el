@@ -192,12 +192,12 @@ Then show the tool call.  Return the tool call id."
     (puthash id state calls)
     (let-alist state
       (egent--update-tool-call session id
-                         :title .title
-                         :kind .kind
-                         :status .status
-                         :files (-tool-call-files state)
-                         :content (when body-changed
-                                    (-tool-call-content state))))
+                               `((title . ,.title)
+                                 (kind . ,.kind)
+                                 (status . ,.status)
+                                 (files . ,(-tool-call-files state))
+                                 (content . ,(when body-changed
+                                               (-tool-call-content state))))))
     id))
 
 (defun -tool-call-files (state)
@@ -486,7 +486,7 @@ futur of the response."
        (acp-shutdown :client client)
        (futur-failed err)))))
 
-(cl-defmethod egent--session-prompt ((session -session) text)
+(cl-defmethod egent--session-send-message ((session -session) text)
   (futur-let* ((result <- (-request
                            session
                            (acp-make-session-prompt-request
