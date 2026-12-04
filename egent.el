@@ -592,6 +592,49 @@ scroll such that point is on the last line."
       (with-selected-window window
         (recenter (- -1 scroll-margin))))))
 
+;;; Output edits and undo
+
+(defun -call-with-output-edit (position function)
+  "Call FUNCTION, an edit of the text from POSITION on, without recording undo.
+FUNCTION is called with point at POSITION, and point is restored after.
+The output of the agent is not for the user to undo, but the text typed
+at the prompt, after the output, is.  Move the positions of the undo
+entries from POSITION on by the change in the size of the buffer."
+  (let ((size (buffer-size))
+        (position (if (markerp position) (marker-position position) position)))
+    (unwind-protect
+        (let ((buffer-undo-list t))
+          (save-excursion
+            (goto-char position)
+            (funcall function)))
+      (unless (eq buffer-undo-list t)
+        (let ((delta (- (buffer-size) size)))
+          (unless (zerop delta)
+            ;; Shift the undo list: Add DELTA to the positions at or
+            ;; after POSITION in `buffer-undo-list'.
+            (let ((list buffer-undo-list)
+                  (shift (lambda (n) (if (>= n position) (+ n delta) n))))
+              (while list
+                (pcase (car list)
+                  ((and (pred integerp) point)
+                   (setcar list (funcall shift point)))
+                  ((and `(,(pred integerp) . ,(pred integerp)) entry)
+                   (setcar entry (funcall shift (car entry)))
+                   (setcdr entry (funcall shift (cdr entry))))
+                  ((and `(,(pred stringp) . ,(pred integerp)) entry)
+                   (setcdr entry (funcall shift (cdr entry))))
+                  ((and `(nil ,_ ,_ ,(pred integerp) . ,(pred integerp)) entry)
+                   (let ((range (nthcdr 3 entry)))
+                     (setcar range (funcall shift (car range)))
+                     (setcdr range (funcall shift (cdr range))))))
+                (pop list)))))))))
+
+(defmacro -with-output-edit (position &rest body)
+  "Run BODY at POSITION, editing the text from there on, without recording undo.
+Point is restored afterwards.  See `egent--call-with-output-edit'."
+  (declare (indent 1) (debug t))
+  `(-call-with-output-edit ,position (lambda () ,@body)))
+
 (defun -add-block (type data &optional id streaming)
   "Insert a new block of TYPE with DATA before the prompt and return it.
 ID and STREAMING are the initial values of these slots.  Thoughts and
@@ -615,14 +658,13 @@ tool calls start collapsed if `egent-collapse-activity' is t."
                                          t)
                             :streaming streaming))
         (inhibit-read-only t))
-    (save-excursion
-      (goto-char -output-marker)
+    (-with-output-edit -output-marker
       (let ((start (point)))
         (-insert-block block)
         (setf (-block-start block) (copy-marker start)
               (-block-end block) (point-marker))
-        (insert (propertize "\n\n" 'field 'output))))
-    (-collapse-block block)
+        (insert (propertize "\n\n" 'field 'output)))
+      (-collapse-block block))
     (run-hooks 'egent-output-hook)
     (when id (puthash id block -blocks))
     block))
@@ -632,20 +674,18 @@ tool calls start collapsed if `egent-collapse-activity' is t."
   (let ((inhibit-read-only t)
         (start (-block-start block))
         (end (-block-end block)))
-    (save-excursion
-      (goto-char start)
+    (-with-output-edit start
       (delete-region start end)
       (-insert-block block)
-      (set-marker end (point)))
-    (-collapse-block block)
+      (set-marker end (point))
+      (-collapse-block block))
     (run-hooks 'egent-output-hook)))
 
 (defun -append-to-block (block string)
   "Insert STRING at the end of BLOCK."
   (let ((inhibit-read-only t)
         (end (-block-end block)))
-    (save-excursion
-      (goto-char end)
+    (-with-output-edit end
       (insert string)
       (add-text-properties end (point) `(field output egent-block ,block))
       (when (-block-hidden block)
@@ -707,7 +747,8 @@ be collapsed, which have no toggle button at their start."
   "Collapse BLOCK if HIDDEN, else expand it."
   (unless (eq (not hidden) (not (-block-hidden block)))
     (setf (-block-hidden block) hidden)
-    (-collapse-block block)))
+    (-with-output-edit (-block-start block)
+      (-collapse-block block))))
 
 (defun -toggle-block (block)
   "Collapse BLOCK if it is expanded, and vice versa."
@@ -1184,8 +1225,7 @@ Signal an error if the visiting buffer has unsaved changes."
            (old-length (- end start)))
       ;; Insert the new prompt before deleting the old one, so that
       ;; point at the old prompt ends up after the new one.
-      (save-excursion
-        (goto-char start)
+      (-with-output-edit start
         (insert (-prompt-string))
         (delete-region (point) (+ (point) old-length))
         (set-marker -output-marker start)
@@ -1194,7 +1234,8 @@ Signal an error if the visiting buffer has unsaved changes."
 (defun -insert-prompt ()
   "Insert a new prompt at the end of the buffer.
 Text before it becomes part of the history; new blocks are inserted
-right before the prompt."
+right before the prompt.  Forget the undo history, which is that of
+the previous prompts."
   (let ((inhibit-read-only t)
         (proc (get-buffer-process (current-buffer))))
     (save-excursion
@@ -1202,7 +1243,9 @@ right before the prompt."
       (let ((start (point)))
         (insert (-prompt-string))
         (set-marker -output-marker start)
-        (set-marker (process-mark proc) (point))))))
+        (set-marker (process-mark proc) (point))))
+    (unless (eq buffer-undo-list t)
+      (setq buffer-undo-list nil))))
 
 (defun -send-input (_proc input)
   "Send INPUT, typed at the prompt, to the current session.

@@ -739,6 +739,59 @@ This handles the constructs of `egent--header-line-format', since
         (egent--update-message session "m1" 'message "Done" t)
         (should (eq (funcall hidden '(tool . "c1")) (and setting t)))))))
 
+(ert-deftest egent-undo-keeps-output ()
+  ;; Output arriving while the user edits the prompt is not undone.
+  (with-temp-buffer
+    (egent-session-mode)
+    (let ((session (egent-acp--session-create :buffer (current-buffer))))
+      (buffer-enable-undo)
+      ;; A stand-in for the prompt, so that typed text is after the
+      ;; output marker.
+      (insert "> ")
+      (set-marker egent--output-marker (point-min))
+      (undo-boundary)
+      (insert "first")
+      (undo-boundary)
+      (egent--insert-chunk session 'message "Hello ")
+      (goto-char (point-max))
+      (insert " second")
+      (undo-boundary)
+      (egent--insert-chunk session 'message "world")
+      (egent--finalize-last-block)
+      (let ((block (egent--last-block))
+            (typed (lambda ()
+                     (buffer-substring-no-properties
+                      (marker-position egent--output-marker) (point-max)))))
+        (should (string-suffix-p "first second" (funcall typed)))
+        (undo)
+        (should (string-suffix-p "first" (funcall typed)))
+        (undo-boundary)
+        (let ((last-command 'undo))
+          (undo))
+        (should-not (string-search "first" (funcall typed)))
+        (should (equal (buffer-substring-no-properties
+                        (egent--block-start block) (egent--block-end block))
+                       "Hello world"))))))
+
+(ert-deftest egent-new-prompt-resets-undo ()
+  ;; Undo does not reach the text of earlier prompts.
+  (-with-session
+    (goto-char (point-max))
+    (insert "hello")
+    (should buffer-undo-list)
+    (comint-send-input)
+    (should-not buffer-undo-list)))
+
+(ert-deftest egent-output-without-undo ()
+  ;; Output works in buffers where undo is disabled.
+  (with-temp-buffer
+    (egent-session-mode)
+    (let ((session (egent-acp--session-create :buffer (current-buffer))))
+      (buffer-disable-undo)
+      (egent--insert-chunk session 'message "Hello")
+      (should (eq buffer-undo-list t))
+      (should (string-search "Hello" (buffer-string))))))
+
 (defun -markdown-available-p ()
   "Return non-nil if Markdown can be rendered."
   (and (treesit-available-p)
