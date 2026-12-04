@@ -335,7 +335,7 @@ This handles the constructs of `egent--header-line-format', since
         (egent--update-info -session :title "Other title")
         (should (equal (buffer-name) name))))))
 
-(ert-deftest egent-current-provider ()
+(ert-deftest egent-default-provider ()
   (let ((egent-providers '((a :backend acp) (b :backend acp)))
         (asked nil))
     (cl-letf (((symbol-function 'completing-read)
@@ -349,17 +349,17 @@ This handles the constructs of `egent--header-line-format', since
         (should (equal asked '(("a" "b"))))
         (setq asked nil)
         ;; With exactly one, don't.
-        (setq egent-current-provider 'a)
+        (setq egent-default-provider 'a)
         (should (equal (egent--providers) '((a :backend acp))))
         (should (eq (egent--read-provider) 'a))
-        (setq egent-current-provider '(nope b a))
+        (setq egent-default-provider '(nope b a))
         (should (equal (egent--providers) '((b :backend acp) (a :backend acp))))
         (should (eq (egent--read-provider) 'a))
         (should (equal asked '(("b" "a"))))
-        (setq egent-current-provider 'nope)
+        (setq egent-default-provider 'nope)
         (should (equal (egent--providers) egent-providers)))))
-  (should (safe-local-variable-p 'egent-current-provider '(a b)))
-  (should-not (safe-local-variable-p 'egent-current-provider '(a "b"))))
+  (should (safe-local-variable-p 'egent-default-provider '(a b)))
+  (should-not (safe-local-variable-p 'egent-default-provider '(a "b"))))
 
 (ert-deftest egent-set-current-provider ()
   ;; A new session buffer has the provider of its session as the
@@ -368,12 +368,12 @@ This handles the constructs of `egent--header-line-format', since
                             :command ("python3" ,-agent-script))
                            (other :backend acp))))
     (with-temp-buffer
-      (setq egent-current-provider '(other fake))
+      (setq egent-default-provider '(other fake))
       (let ((buffer (egent--new-session 'fake temporary-file-directory)))
         (unwind-protect
             (with-current-buffer buffer
-              (should (local-variable-p 'egent-current-provider))
-              (should (eq egent-current-provider 'fake))
+              (should (local-variable-p 'egent-default-provider))
+              (should (eq egent-default-provider 'fake))
               (let ((-session egent--session))
                 (-wait (lambda () (eq (egent--session-status -session) 'ready)))))
           (kill-buffer buffer))))))
@@ -396,18 +396,18 @@ This handles the constructs of `egent--header-line-format', since
                  (if (string-prefix-p "Provider" prompt) "fake" "")))
               ((symbol-function 'egent--saved-sessions) (lambda (&rest _) nil)))
       (let (args)
-        (dolist (case '((nil (egent-current-provider . nil)
+        (dolist (case '((nil (egent-default-provider . nil)
                              ("Provider" "Session (empty for a new one)"))
-                        (4 (egent-current-provider . nil)
+                        (4 (egent-default-provider . nil)
                            ("Directory" "Provider" "Session (empty for a new one)"))
-                        (nil (egent-current-provider . fake)
+                        (nil (egent-default-provider . fake)
                              ("Session (empty for a new one)"))
-                        (4 (egent-current-provider . fake)
+                        (4 (egent-default-provider . fake)
                            ("Directory" "Session (empty for a new one)"))))
           (pcase-let ((`(,prefix (_ . ,current) ,expected) case))
             (setq prompts nil)
             (with-temp-buffer
-              (setq-local egent-current-provider current)
+              (setq-local egent-default-provider current)
               (setq-local default-directory root)
               (let ((current-prefix-arg prefix))
                 (setq args (cadr (interactive-form #'egent-find-session)))
@@ -551,7 +551,7 @@ This handles the constructs of `egent--header-line-format', since
          (buffers nil))
     (make-directory inside)
     (with-temp-file (expand-file-name ".dir-locals.el" root)
-      (prin1 '((nil . ((egent-current-provider . (b c))))) (current-buffer)))
+      (prin1 '((nil . ((egent-default-provider . (b c))))) (current-buffer)))
     (cl-letf (((symbol-function 'egent--list-saved-sessions) #'ignore))
       (save-window-excursion
         (unwind-protect
@@ -575,21 +575,21 @@ This handles the constructs of `egent--header-line-format', since
                 (with-current-buffer "*Egent Sessions*"
                   (should (equal default-directory (expand-file-name "~/")))
                   (should-not list-buffers-directory)
-                  (should-not egent-current-provider)
+                  (should-not egent-default-provider)
                   (should-not list-buffers-directory)
                   (should (= (length (egent--session-menu-entries)) 3))))
               ;; 2. All directories, but only the current providers.
               (with-temp-buffer
-                (setq egent-current-provider '(b a))
+                (setq egent-default-provider '(b a))
                 (egent-list-sessions)
                 (push (get-buffer "*Egent Sessions: b,a*") buffers)
                 (with-current-buffer "*Egent Sessions: b,a*"
                   (should (equal default-directory (expand-file-name "~/")))
                   (should-not list-buffers-directory)
-                  (should (equal egent-current-provider '(b a)))
+                  (should (equal egent-default-provider '(b a)))
                   (should-not list-buffers-directory)
                   (should (= (length (egent--session-menu-entries)) 3)))
-                (setq egent-current-provider 'a)
+                (setq egent-default-provider 'a)
                 (egent-list-sessions)
                 (push (get-buffer "*Egent Sessions: a*") buffers)
                 (with-current-buffer "*Egent Sessions: a*"
@@ -598,7 +598,7 @@ This handles the constructs of `egent--header-line-format', since
               ;; 3. A directory, and the providers of its dir-locals,
               ;; whatever the current buffer says.
               (with-temp-buffer
-                (setq egent-current-provider 'a)
+                (setq egent-default-provider 'a)
                 (egent-list-sessions root)
                 (let ((name (format "*Egent Sessions: %s*"
                                     (file-name-nondirectory
@@ -607,7 +607,7 @@ This handles the constructs of `egent--header-line-format', since
                   (with-current-buffer name
                     (should (equal default-directory root))
                     (should (equal list-buffers-directory root))
-                    (should (equal egent-current-provider '(b c)))
+                    (should (equal egent-default-provider '(b c)))
                     ;; Only the open session of provider b inside ROOT.
                     (let ((entries (egent--session-menu-entries)))
                       (should (= (length entries) 1))
@@ -803,7 +803,18 @@ This handles the constructs of `egent--header-line-format', since
                     ;; The opening delimiter is hidden only once the
                     ;; closing one arrives, on a later line.
                     ("A **bold that\nspans lines** here"
-                     "A bold that\nspans lines here")))
+                     "A bold that\nspans lines here")
+                    ;; A line with only "-" makes the previous line a
+                    ;; heading, until the list item arrives.
+                    ("Intro:\n- a\n- b"
+                     "Intro:\n- a\n- b")
+                    ;; A closing delimiter at the end of a line.
+                    ("- **Title:**\n  - It follows.\n- Other"
+                     "- Title:\n  - It follows.\n- Other")
+                    ;; A trailing delimiter that has no closing one yet
+                    ;; must not change the rendering of earlier text.
+                    ("**Bold** one\n- **Item.** Text\n\n**R"
+                     "Bold one\n- Item. Text\n\n**R")))
       (let ((text (car case))
             streamed whole)
         (with-temp-buffer
@@ -956,6 +967,70 @@ This handles the constructs of `egent--header-line-format', since
                                "Intro\n\n```sh\necho hi\n```" t)
         (jit-lock-fontify-now)
         (should (invisible-p (1- (egent--block-end (egent--last-block)))))))))
+
+(ert-deftest egent-render-markdown-parses-only-the-message ()
+  ;; Regression test for slow streaming.  `font-lock-fontify-region'
+  ;; widens the buffer unless `font-lock-dont-widen' is set, so each
+  ;; fontification parsed the whole session as a single Markdown
+  ;; document: the cost grew with the session instead of the message,
+  ;; and an unclosed fence in an earlier block blanked later messages.
+  ;; (The parsers cannot reuse their trees for the inline grammar, so
+  ;; the amount of text parsed is what decides the cost.)
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity nil)
+        (sizes nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
+        (egent--update-message session "m0" 'message
+                               "An unclosed fence:\n\n```\nfoo\n" t)
+        (dotimes (i 50)
+          (egent--update-message session (format "h%d" i) 'message
+                                 (format "Earlier **message** %d, long enough to count.\n" i)
+                                 t))
+        (jit-lock-fontify-now)
+        (egent--update-message session "m" 'message "Later **bold** text" t)
+        (let ((block (egent--last-block)))
+          (advice-add 'treesit-font-lock-fontify-region :before
+                      (lambda (&rest _)
+                        (push (- (point-max) (point-min)) sizes))
+                      '((name . egent-test-size)))
+          (unwind-protect
+              (progn
+                (jit-lock-fontify-now (egent--block-start block)
+                                      (egent--block-end block))
+                (should sizes)
+                ;; Only the message (and its line break) is parsed.
+                (should (<= (apply #'max sizes)
+                            (- (egent--block-end block)
+                               (egent--block-start block)
+                               -2)))
+                ;; And the earlier fence does not affect it.
+                (should (invisible-p (+ (egent--block-start block) 6))))
+            (advice-remove 'treesit-font-lock-fontify-region 'egent-test-size)))))))
+
+(ert-deftest egent-render-markdown-forgets-inline-ranges ()
+  ;; Regression test for slow streaming.  The inline parser parses all
+  ;; its ranges again when any of them changes, so its cost grows with
+  ;; the number of ranges it keeps.  Those of text fontified earlier
+  ;; must be dropped when fontifying the end of a growing message.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
+        (egent--insert-chunk session 'message
+                             (apply #'concat (make-list 40 "Some **bold** text.\n\n")))
+        (jit-lock-fontify-now)
+        (let ((end (point-max)))
+          (egent--insert-chunk session 'message "More text")
+          (jit-lock-fontify-now (- end 5) (point-max)))
+        (with-current-buffer egent--markdown-buffer
+          (should (<= (length (treesit-parser-included-ranges
+                               (treesit-parser-create 'markdown-inline)))
+                      3)))))))
 
 (ert-deftest egent-saved-session-table ()
   (let* ((table (egent--saved-session-table

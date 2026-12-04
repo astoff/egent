@@ -90,7 +90,7 @@ The customization interface offers ready-made PLISTs for some agents."
                         (const :tag "T3" (:backend t3))
                         (sexp :tag "Custom provider"))))
 
-(defcustom egent-current-provider nil
+(defcustom egent-default-provider nil
   "Name of the provider to use, or a list of names, or nil for all.
 The names are keys of `egent-providers'.  Commands that work with one
 provider, such as `egent-find-session', use the first one; commands that
@@ -126,8 +126,6 @@ the text are kept.  The prompt is updated when the title changes."
   "Hook run in the session buffer after the agent changed its text.
 The changes are in the text before the prompt."
   :type 'hook)
-
-(add-hook 'egent-output-hook #'-scroll-to-bottom-maybe)
 
 (defcustom egent-collapse-activity t
   "When to hide the details of agent thoughts and tool calls.
@@ -259,7 +257,7 @@ a cons (AMOUNT . CURRENCY).")
 (defvar-local -session nil
   "The session shown in the current buffer.")
 
-(defmacro -with-session (session &rest body)
+(defmacro -with-session-buffer (session &rest body)
   "Run BODY in the buffer of SESSION, if it is still live."
   (declare (indent 1) (debug t))
   (let ((buf (gensym "buffer")))
@@ -285,7 +283,7 @@ value is unspecified."
   (futur-bind futur
               #'ignore
               (lambda (err)
-                (-with-session session
+                (-with-session-buffer session
                   (-notice session
                            (format "%s failed: %s" what
                                    (error-message-string err))
@@ -587,6 +585,8 @@ there is no such block."
   "Scroll to follow output the agent inserted before the prompt.
 In each window showing the buffer with point at the end of the buffer,
 scroll such that point is on the last line."
+  ;; FIXME: this could be used in egent-output-hook, but leads to
+  ;; performance issues.
   (dolist (window (get-buffer-window-list nil nil t))
     (when (= (window-point window) (point-max))
       (with-selected-window window
@@ -651,6 +651,11 @@ tool calls start collapsed if `egent-collapse-activity' is t."
       (when (-block-hidden block)
         (put-text-property end (point) 'invisible 'egent-hidden))
       (set-marker end (point)))
+    ;; New text can change the meaning of the text before it, such as
+    ;; a delimiter that pairs with an earlier one, so render the whole
+    ;; of a Markdown block again, as far as it is displayed.
+    (when (eq (-block-type block) 'message)
+      (jit-lock-refontify (-block-start block) end))
     (run-hooks 'egent-output-hook)))
 
 (defun -collapse-block (block)
@@ -680,13 +685,14 @@ be collapsed, which have no toggle button at their start."
           (delete-region (point) (+ (point) (- button-end start))))
         ;; Touch only the invisibility of collapsing, not the markup
         ;; hidden by the Markdown renderer.
-        (save-restriction
-          (narrow-to-region start end)
-          (-map-property-runs 'invisible
-                              (lambda (from to value)
-                                (when (eq value 'egent-hidden)
-                                  (remove-text-properties
-                                   from to '(invisible nil))))))
+        (save-excursion
+          (goto-char start)
+          (while-let (((< (point) end))
+                      (match (text-property-search-forward
+                              'invisible 'egent-hidden t)))
+            (remove-text-properties (prop-match-beginning match)
+                                    (min end (prop-match-end match))
+                                    '(invisible nil))))
         (when (-block-hidden block)
           (goto-char start)
           (move-to-column fill-column)
@@ -717,38 +723,6 @@ be collapsed, which have no toggle button at their start."
 
 ;;; Markdown
 
-(declare-function markdown-table-at-point-p "markdown-mode")
-(declare-function markdown-table-align "markdown-mode")
-(declare-function markdown-table-end "markdown-mode")
-
-(defun -align-tables ()
-  "Align all Markdown tables in the current buffer, if `markdown-mode' is on."
-  (when (and (derived-mode-p 'markdown-mode)
-             (fboundp 'markdown-table-align))
-    (let ((inhibit-read-only t))
-      (save-excursion
-        (goto-char (point-min))
-        (while (not (eobp))
-          (if (markdown-table-at-point-p)
-              (let ((start (line-beginning-position)))
-                (markdown-table-align)
-                (goto-char (markdown-table-end))
-                ;; Make sure to progress.
-                (when (<= (point) start)
-                  (goto-char start)
-                  (forward-line 1)))
-            (forward-line 1)))))))
-
-(defun -map-property-runs (prop function)
-  "Call FUNCTION on each run of text with a non-nil PROP in the buffer.
-FUNCTION receives the start, end and value of the run."
-  (let ((from (point-min)))
-    (while (< from (point-max))
-      (let ((to (next-single-property-change from prop nil (point-max)))
-            (value (get-text-property from prop)))
-        (when value (funcall function from to value))
-        (setq from to)))))
-
 (defvar-local -markdown-buffer nil
   "The buffer that renders Markdown for this buffer, or `none'.
 It is an indirect buffer in `markdown-ts-view-mode' that is created when
@@ -757,6 +731,7 @@ needed.  See `egent--fontify-region'.")
 (defvar markdown-ts-view-mode-pre-init-hook)
 (defvar treesit-auto-install-grammar)
 (declare-function markdown-ts-view-mode "markdown-ts-mode")
+(declare-function markdown-ts-mode-install-parsers "markdown-ts-mode")
 (declare-function markdown-ts--code-block-ts-language "markdown-ts-mode")
 
 (defun -code-block-parser (node)
@@ -764,56 +739,59 @@ needed.  See `egent--fontify-region'.")
 This is `markdown-ts--code-block-ts-language', which also arranges for
 the fontification of code in languages without a tree-sitter mode,
 except that it creates the parser of the language here, since embedded
-parsers are not local ones.  See `egent--make-markdown-buffer'."
+parsers are not local ones.  See `egent--create-markdown-buffer'."
   (when-let* ((language (markdown-ts--code-block-ts-language node)))
     (when (treesit-language-available-p language)
       (treesit-parser-create language)
       language)))
 
-(defun -make-markdown-buffer ()
+(defun -create-markdown-buffer ()
   "Create the Markdown buffer for the current buffer.
 Return nil if rendering is not possible."
-  (when (and egent-render-markdown
-             (treesit-available-p)
-             (treesit-language-available-p 'markdown)
-             (treesit-language-available-p 'markdown-inline))
+  (when (and egent-render-markdown (treesit-available-p))
     (require 'markdown-ts-mode)
-    (let ((base (current-buffer))
-          (work (make-indirect-buffer
-                 (current-buffer)
-                 (generate-new-buffer-name
-                  (format " *egent-markdown: %s*" (buffer-name)))
-                 nil)))
-      (with-current-buffer work
-        (let ((treesit-auto-install-grammar 'never))
-          ;; The view mode hides the line breaks of hidden fence lines
-          ;; too.  Its hook would add a final newline to the text.
-          (let ((markdown-ts-view-mode-pre-init-hook nil))
-            (delay-mode-hooks (markdown-ts-view-mode)))
-          ;; Embedded parsers must not be local ones, which Emacs
-          ;; deletes as the text changes.  Emacs removes a deleted
-          ;; parser of an indirect buffer from the parser list of that
-          ;; buffer rather than from the list it shares with its base
-          ;; buffer.  Any later edit of the text, in either buffer,
-          ;; then signals an error.
-          (treesit-parser-create 'markdown-inline)
-          (setq-local treesit-range-settings
-                      (treesit-range-rules
-                       :embed 'markdown-inline
-                       :host 'markdown
-                       '((inline) @markdown-inline)
-                       :embed #'-code-block-parser
-                       :host 'markdown
-                       '((fenced_code_block
-                          (info_string (language) @language)
-                          (code_fence_content) @content))))
-          ;; Fontify only the text the base buffer asks for.
-          (setq-local font-lock-dont-widen t)
-          (add-hook 'font-lock-extend-region-functions
-                    #'-extend-region-to-inline nil t)))
-      (with-current-buffer base
-        (add-to-invisibility-spec 'markdown-ts--markup))
-      work)))
+    ;; Offer to install the Markdown parsers, but never those of the
+    ;; languages of code blocks, which must not interrupt rendering.
+    (markdown-ts-mode-install-parsers nil)
+    (when (and (treesit-language-available-p 'markdown)
+               (treesit-language-available-p 'markdown-inline))
+      (add-to-invisibility-spec 'markdown-ts--markup)
+      (with-current-buffer (make-indirect-buffer
+                            (current-buffer)
+                            (generate-new-buffer-name " *egent-markdown*")
+                            nil)
+        ;; The view mode hides the line breaks of hidden fence lines
+        ;; too.  Its hook would add a final newline to the text.
+        (let ((markdown-ts-view-mode-pre-init-hook nil))
+          (delay-mode-hooks (markdown-ts-view-mode)))
+        ;; Embedded parsers must not be local ones, which Emacs
+        ;; deletes as the text changes.  Emacs removes a deleted
+        ;; parser of an indirect buffer from the parser list of that
+        ;; buffer rather than from the list it shares with its base
+        ;; buffer.  Any later edit of the text, in either buffer,
+        ;; then signals an error.
+        (treesit-parser-create 'markdown-inline)
+        ;; A single parser sees its ranges as one text, so after the
+        ;; end of a range it looks at the start of the next range.  Take
+        ;; the line break after each inline element into the range, or a
+        ;; closing delimiter at the end of a line, such as in
+        ;; "- **Title:**", is not recognized for what follows it.
+        (setq-local treesit-range-settings
+                    (treesit-range-rules
+                     :embed 'markdown-inline
+                     :host 'markdown
+                     :offset '(0 . 1)
+                     '((inline) @markdown-inline)
+                     :embed #'-code-block-parser
+                     :host 'markdown
+                     '((fenced_code_block
+                        (info_string (language) @language)
+                        (code_fence_content) @content))))
+        ;; Fontify only the text the base buffer asks for.
+        (setq-local font-lock-dont-widen t)
+        (add-hook 'font-lock-extend-region-functions
+                  #'-extend-region-to-inline nil t)
+        (current-buffer)))))
 
 (defun -inline-bounds (position)
   "Return the start and end of the inline element at POSITION, as a cons.
@@ -826,9 +804,10 @@ Return nil if there is none.  This is for Markdown buffers."
 
 (defun -extend-region-to-inline ()
   "Extend the region to fontify to whole inline elements.
-These can span lines, such as emphasis whose opening delimiter is hidden
-only once the closing one arrives, on a later line.  This is a member of
-`font-lock-extend-region-functions' in Markdown buffers."
+These can span lines, such as emphasis whose opening
+delimiter is hidden only once the closing one arrives, on a later line.
+This is a member of `font-lock-extend-region-functions' in Markdown
+buffers."
   (defvar font-lock-beg)
   (defvar font-lock-end)
   (let ((beg font-lock-beg)
@@ -839,11 +818,11 @@ only once the closing one arrives, on a later line.  This is a member of
       (setq font-lock-end (max font-lock-end (cdr bounds))))
     (or (/= beg font-lock-beg) (/= end font-lock-end))))
 
-(defun -markdown-buffer ()
+(defun -get-markdown-buffer ()
   "Return the buffer that renders Markdown for the current buffer.
 Create it if necessary.  Return nil if rendering is not possible."
   (unless -markdown-buffer
-    (setq -markdown-buffer (or (-make-markdown-buffer) 'none)))
+    (setq -markdown-buffer (or (-create-markdown-buffer) 'none)))
   (and (buffer-live-p -markdown-buffer) -markdown-buffer))
 
 (defun -markdown-region-at (position)
@@ -861,7 +840,7 @@ Markdown, such as that of agent messages, is rendered when it is
 displayed, and only the displayed part.  Each Markdown text is rendered
 in the Markdown buffer, an indirect buffer narrowed to the text, which
 shares the text and so the text properties."
-  (when-let* ((work (-markdown-buffer)))
+  (when-let* ((work (-get-markdown-buffer)))
     (let ((pos start))
       (while (< pos end)
         (let ((next (min (next-single-property-change pos 'egent-block nil end)
@@ -874,6 +853,12 @@ shares the text and so the text properties."
                 ;; which is the next character.
                 (widen)
                 (narrow-to-region (car region) (min (1+ (cdr region)) (point-max)))
+                ;; The inline parser keeps the ranges it was given
+                ;; and parses them all again whenever one changes, so
+                ;; forget those of the text rendered before.  Fontifying
+                ;; sets those of the text to render now.
+                (treesit-parser-set-included-ranges
+                 (treesit-parser-create 'markdown-inline) nil)
                 (font-lock-fontify-region pos next)
                 ;; Overlays are used for the code block background;
                 ;; those are not shared with the base buffer, so turn
@@ -902,15 +887,9 @@ shares the text and so the text properties."
 ;; Backends call these functions to report what happens in a session.
 ;; They can be called from any buffer.
 
-(defun -refresh (session)
-  "Update the mode line and header line of SESSION's buffer.
-Also update the session lists."
-  (-with-session session (force-mode-line-update))
-  (-refresh-session-menus))
-
 (defun -notice (session text &optional face)
   "Show TEXT as a notice in SESSION's buffer, with FACE if non-nil."
-  (-with-session session
+  (-with-session-buffer session
     (-add-block 'notice `((text . ,text) (face . ,face)))
     nil))
 
@@ -919,7 +898,7 @@ Also update the session lists."
 TYPE is `message' for agent messages, `thought' for agent thoughts or
 `user' for user messages (which the agent sends when replaying a
 session).  Consecutive chunks of the same type are joined."
-  (-with-session session
+  (-with-session-buffer session
     (let ((block (-last-block)))
       (unless (and block
                    (eq (-block-type block) type)
@@ -947,7 +926,7 @@ session).  Consecutive chunks of the same type are joined."
 This is for backends that report the whole text of messages as it
 grows, rather than chunks.  TYPE is as in `egent--insert-chunk' and
 TEXT the text so far.  FINAL non-nil means the message is complete."
-  (-with-session session
+  (-with-session-buffer session
     (let ((block (gethash (cons type id) -blocks)))
       (if (not block)
           (-add-block type `((text . ,text))
@@ -979,7 +958,7 @@ ACP: \"pending\", \"in_progress\", \"completed\" or \"failed\"),
 affects.  Only the keys with non-nil values change.  When the
 tool call completes, unmodified buffers visiting its files are
 reverted."
-  (-with-session session
+  (-with-session-buffer session
     (let* ((block (gethash (cons 'tool id) -blocks))
            (old-status (and block (alist-get 'status (-block-data block)))))
       (if block
@@ -998,7 +977,7 @@ reverted."
 (defun -update-plan (session entries)
   "Show the plan of SESSION, which now consists of ENTRIES.
 Each entry is a plist with keys :content and :status, as in ACP."
-  (-with-session session
+  (-with-session-buffer session
     (if-let* ((block (gethash 'plan -blocks)))
         (progn
           (setf (alist-get 'entries (-block-data block)) entries)
@@ -1015,7 +994,7 @@ completes with the id of the chosen option, or nil if the request
 was cancelled."
   (futur-new
    (lambda (futur)
-     (-with-session session
+     (-with-session-buffer session
        (when-let* ((tool (and tool-call-id
                               (gethash (cons 'tool tool-call-id) -blocks))))
          (-set-block-hidden tool nil))
@@ -1065,8 +1044,9 @@ PROPS is a plist whose keys are among :title, :modes, :mode,
 :options, :commands and :usage, with values as described in the
 slots of `egent--session'.  Only the given properties change."
   (while props
-    (let ((value (cadr props)))
-      (pcase (car props)
+    (let ((key (pop props))
+          (value (pop props)))
+      (pcase key
         (:title (unless (equal value (-session-title session))
                   (setf (-session-title session) value)
                   (-update-names session)))
@@ -1074,19 +1054,18 @@ slots of `egent--session'.  Only the given properties change."
         (:mode (setf (-session-mode session) value))
         (:options (setf (-session-options session) value))
         (:commands (setf (-session-commands session) value))
-        (:usage (setf (-session-usage session) value))))
-    (setq props (cddr props)))
-  (-refresh session))
+        (:usage (setf (-session-usage session) value)))))
+  (-refresh-session-menus session))
 
 (defun -on-exit (session reason)
   "Report that the agent of SESSION terminated, for the given REASON."
   (unless (eq (-session-status session) 'dead)
     (setf (-session-status session) 'dead)
-    (-with-session session
+    (-with-session-buffer session
       (-cancel-permissions)
       (-notice session (format "Agent terminated: %s" (string-trim reason))
                'egent-error))
-    (-refresh session)))
+    (-refresh-session-menus session)))
 
 ;;; Prompt turns
 
@@ -1106,7 +1085,7 @@ slots of `egent--session'.  Only the given properties change."
       (setf (-session-status session) 'busy
             (-session-updated session) (let ((current-time-list nil))
                                          (current-time)))
-      (-refresh session)
+      (-refresh-session-menus session)
       (let ((turn (-futur-call #'-session-send-message session text)))
         (setf (-session-turn session) turn)
         (-report-failure session
@@ -1129,7 +1108,7 @@ REASON is the stop reason, or nil if the turn failed with ERR."
     (when (eq (-session-status session) 'busy)
       (setf (-session-status session) 'ready))
     (unwind-protect
-        (-with-session session
+        (-with-session-buffer session
           (-finalize-last-block)
           (-cancel-permissions)
           (remhash 'plan -blocks)
@@ -1143,7 +1122,7 @@ REASON is the stop reason, or nil if the turn failed with ERR."
                        (format "Prompt turn ended: %s"
                                (string-replace "_" " " (format "%s" reason)))
                        'egent-error))))
-      (-refresh session)
+      (-refresh-session-menus session)
       (-next-prompt session))))
 
 ;;; Files
@@ -1421,9 +1400,9 @@ PROVIDER is an element of `egent-providers'."
 (defun -providers ()
   "Return the providers of the current context.
 These are the elements of `egent-providers' named by
-`egent-current-provider', or all of them if it names none."
+`egent-default-provider', or all of them if it names none."
   (or (delq nil (mapcar (lambda (name) (assq name egent-providers))
-                        (ensure-list egent-current-provider)))
+                        (ensure-list egent-default-provider)))
       egent-providers
       (user-error "No providers; see `egent-providers'")))
 
@@ -1591,7 +1570,7 @@ to show an open session, use `egent-pop-to-session' or
 `egent-list-sessions'.
 
 Interactively, ask for the provider, among those given by
-`egent-current-provider', unless there is only one.  Then ask for a
+`egent-default-provider', unless there is only one.  Then ask for a
 session, offering the saved sessions of the provider for completion;
 an empty answer starts a new session.  The directory is the current
 project's root or, outside of projects, `default-directory'.  With a
@@ -1632,7 +1611,7 @@ prefix argument, also ask for the directory first."
   "Start a session with PROVIDER in DIRECTORY and return its buffer.
 If ID is non-nil, resume the saved session with that id.  TITLE is the
 title of the session, if known.  In the new buffer,
-`egent-current-provider' is PROVIDER.  Prompts sent while the session
+`egent-default-provider' is PROVIDER.  Prompts sent while the session
 starts are queued."
   (let* ((session (-session-create provider
                                    :id id
@@ -1645,14 +1624,14 @@ starts are queued."
       (setq default-directory directory)
       (rename-buffer (-format-session egent-buffer-name session) t)
       (egent-session-mode)
-      (setq egent-current-provider provider
+      (setq egent-default-provider provider
             -session session)
       (-update-prompt)
       (goto-char (point-max))
       (-notice session (format "%s %s in %s…"
                                (if id "Resuming" "Starting")
                                provider (abbreviate-file-name directory))))
-    (-refresh session)
+    (-refresh-session-menus session)
     (-report-failure
      session
      (futur-bind (-futur-call #'-session-start session)
@@ -1660,14 +1639,14 @@ starts are queued."
                    (unless (eq (-session-status session) 'dead)
                      (setf (-session-status session) 'ready)
                      (-notice session (if id "Session resumed." "Session started."))
-                     (-refresh session)
+                     (-refresh-session-menus session)
                      (-next-prompt session))
                    nil))
      "Starting the session"
      (lambda (_)
        (setf (-session-status session) 'dead)
        (-session-close session)
-       (-refresh session)))
+       (-refresh-session-menus session)))
     buffer))
 
 (defun -format-session (template session)
@@ -1713,9 +1692,9 @@ TEMPLATE is a function called with SESSION, or a string for
                (if (length= queue 1) "" "s")))
     (if (not (-session-turn session))
         (message "No prompt turn to cancel")
-      (-with-session session (-cancel-permissions))
+      (-with-session-buffer session (-cancel-permissions))
       (-session-cancel session))
-    (-refresh session)))
+    (-refresh-session-menus session)))
 
 (defun egent-answer ()
   "Answer the oldest pending permission request of the current session."
@@ -1760,7 +1739,7 @@ Interactively, ask for both."
      (futur-bind (if (eq option 'mode)
                      (-futur-call #'-session-set-mode session value)
                    (-futur-call #'-session-set-option session option value))
-                 (lambda (_) (-refresh session) nil))
+                 (lambda (_) (-refresh-session-menus session) nil))
      "Setting the option")))
 
 (defun egent-set-model (value)
@@ -1788,11 +1767,11 @@ Interactively, ask for both."
   (interactive nil egent-session-mode)
   (let ((session (-current-session)))
     (when (-session-live-p session)
-      (-with-session session (-cancel-permissions))
+      (-with-session-buffer session (-cancel-permissions))
       (setf (-session-status session) 'dead)
       (-session-close session)
       (-notice session "Session terminated.")
-      (-refresh session))))
+      (-refresh-session-menus session))))
 
 ;;;###autoload
 (defun egent-pop-to-session ()
@@ -1824,7 +1803,8 @@ SESSIONS is a list of plists, as returned by `egent--provider-sessions'.")
   (pcase (-session-status session)
     ('starting "starting")
     ('ready "idle")
-    ('busy (if (-with-session session -permissions) "permission" "working"))
+    ('busy (if (-with-session-buffer session -permissions)
+               "permission" "working"))
     ('dead "terminated")))
 
 (defun -format-time (time)
@@ -1878,16 +1858,22 @@ has no id yet."
                     (abbreviate-file-name directory)
                   ""))))
 
+(defun -session-menu-includes-p (session)
+  "Return non-nil if the session list in the current buffer shows SESSION.
+If the buffer of SESSION was killed, its directory is unknown, so assume
+that this list may have shown it."
+  (or (not (buffer-live-p (-session-buffer session)))
+      (and (assq (car (-session-provider session)) (-providers))
+           (or (not list-buffers-directory)
+               (file-in-directory-p (-session-directory session)
+                                    list-buffers-directory)))))
+
 (defun -session-menu-entries ()
   "Return the entries of the session list, for `tabulated-list-entries'."
-  (let* ((providers (mapcar #'car (-providers)))
-         (open (seq-filter
+  (let* ((open (seq-filter
                 (lambda (buffer)
                   (when-let* ((session (buffer-local-value '-session buffer)))
-                    (and (memq (car (-session-provider session)) providers)
-                         (or (not list-buffers-directory)
-                             (file-in-directory-p (-session-directory session)
-                                                  list-buffers-directory)))))
+                    (-session-menu-includes-p session)))
                 (buffer-list)))
          (ids (mapcar (lambda (buffer)
                         (let ((session (buffer-local-value '-session buffer)))
@@ -2057,11 +2043,14 @@ same session, or move it to the top if the session is gone."
            (forward-line 1))
          (if (and id (not (eobp))) (point) (point-min)))))))
 
-(defun -refresh-session-menus ()
-  "Update the displayed session lists."
+(defun -refresh-session-menus (&optional session)
+  "Redisplay the session lists in windows, after SESSION changed.
+Skip the lists that do not show SESSION.  If SESSION is nil, as when
+there is no session to ask, redisplay all of them."
   (dolist (buffer (seq-uniq (mapcar #'window-buffer (window-list-1 nil 'nomini t))))
     (with-current-buffer buffer
-      (when (derived-mode-p 'egent-session-menu-mode)
+      (when (and (derived-mode-p 'egent-session-menu-mode)
+                 (or (not session) (-session-menu-includes-p session)))
         (-session-menu-print)))))
 
 ;;;###autoload
@@ -2070,9 +2059,9 @@ same session, or move it to the top if the session is gone."
 
 If DIRECTORY is non-nil, list only the sessions in DIRECTORY,
 considering only the providers named by the directory-local value of
-`egent-current-provider'.
+`egent-default-provider'.
 
-If DIRECTORY is nil, list all sessions for `egent-current-provider'.
+If DIRECTORY is nil, list all sessions for `egent-default-provider'.
 
 Interactively, ask for DIRECTORY if a prefix argument is given."
   (interactive
@@ -2087,8 +2076,8 @@ Interactively, ask for DIRECTORY if a prefix argument is given."
                         (let ((default-directory directory))
                           (with-temp-buffer
                             (hack-dir-local-variables-non-file-buffer)
-                            egent-current-provider))
-                      egent-current-provider))
+                            egent-default-provider))
+                      egent-default-provider))
          (buffer (get-buffer-create
                   (cond
                    (directory
@@ -2101,7 +2090,7 @@ Interactively, ask for DIRECTORY if a prefix argument is given."
                    (t "*Egent Sessions*")))))
     (with-current-buffer buffer
       (egent-session-menu-mode)
-      (setq egent-current-provider providers
+      (setq egent-default-provider providers
             default-directory (or directory (expand-file-name "~/"))
             list-buffers-directory directory)
       (-list-saved-sessions)

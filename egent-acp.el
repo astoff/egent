@@ -439,7 +439,7 @@ futur of the response."
                            (acp-make-session-load-request
                             :session-id (egent--session-id session)
                             :cwd (egent--session-directory session)))))
-    (egent--with-session session (egent--finalize-last-block))
+    (egent--with-session-buffer session (egent--finalize-last-block))
     result))
 
 ;;;###autoload

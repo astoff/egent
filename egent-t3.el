@@ -813,7 +813,7 @@ Return a futur of the thread's last read state, a plist with keys
                                        :afterPosition
                                        ,(-session-position session))))
                  (items (-list (plist-get value :items))))
-      (egent--with-session session
+      (egent--with-session-buffer session
         (-show-items session items))
       (let ((title (plist-get (plist-get value :thread) :title)))
         (unless (equal title (egent--session-title session))
