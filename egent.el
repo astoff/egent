@@ -1934,10 +1934,12 @@ that this list may have shown it."
 
 (defun -list-saved-sessions ()
   "Ask the current providers for their saved sessions, for the session list.
-Update the list as the answers come in."
+Keep showing the sessions known so far, and replace those of each
+provider as its answer comes in."
   (let ((buffer (current-buffer))
         (directory list-buffers-directory))
-    (setq -saved-sessions nil
+    (setq -saved-sessions (seq-filter (lambda (entry) (assq (car entry) (-providers)))
+                                      -saved-sessions)
           -session-menu-pending 0)
     (dolist (provider (seq-filter #'-provider-available-p (-providers)))
       (let ((name (car provider))
@@ -1951,16 +1953,18 @@ Update the list as the answers come in."
          (lambda (err)
            (-log "Listing the sessions of %s failed: %s"
                  name (error-message-string err))
-           (-update-saved-sessions buffer name nil)))))
+           (-update-saved-sessions buffer name nil t)))))
     (force-mode-line-update)))
 
-(defun -update-saved-sessions (buffer provider sessions)
-  "Show the saved SESSIONS of PROVIDER in the session list BUFFER."
+(defun -update-saved-sessions (buffer provider sessions &optional failed)
+  "Show the saved SESSIONS of PROVIDER in the session list BUFFER.
+They replace those shown before, unless FAILED, in which case the old
+ones stay."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (decf -session-menu-pending)
-      (when sessions
-        (push (cons provider sessions) -saved-sessions))
+      (unless failed
+        (setf (alist-get provider -saved-sessions nil t) sessions))
       (-session-menu-print)
       (force-mode-line-update)))
   nil)

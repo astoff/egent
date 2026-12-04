@@ -462,6 +462,24 @@ This handles the constructs of `egent--header-line-format', since
         (-test-list-sessions)
       (setq egent-providers saved))))
 
+(ert-deftest egent-session-menu-update-keeps-old-entries ()
+  ;; Reverting does not clear the list: the sessions of a provider are
+  ;; replaced when its answer arrives, and kept if listing fails.
+  (let ((egent-providers '((fake :backend acp :command ("true")))))
+    (with-temp-buffer
+      (egent-session-menu-mode)
+      (setq egent--saved-sessions '((fake (:id "a")) (gone (:id "x"))))
+      (cl-letf (((symbol-function 'egent--provider-available-p) #'ignore))
+        (egent--list-saved-sessions))
+      ;; Providers that are no longer configured are dropped.
+      (should (equal egent--saved-sessions '((fake (:id "a")))))
+      (egent--update-saved-sessions (current-buffer) 'fake nil t)
+      (should (equal egent--saved-sessions '((fake (:id "a")))))
+      (egent--update-saved-sessions (current-buffer) 'fake '((:id "b")))
+      (should (equal egent--saved-sessions '((fake (:id "b")))))
+      (egent--update-saved-sessions (current-buffer) 'fake nil)
+      (should-not egent--saved-sessions))))
+
 (defun -test-list-sessions ()
   "Body of the `egent-list-sessions' test."
   (-with-session
