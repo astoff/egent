@@ -1401,7 +1401,8 @@ Prompts sent while the agent is working are queued.
               comint-input-ignoredups t
               mode-line-process '(:eval (-mode-line-process))
               header-line-format '-header-line-format)
-  (setq -output-marker (point-min-marker)
+  (setq list-buffers-directory default-directory
+        -output-marker (point-min-marker)
         -blocks (make-hash-table :test #'equal)
         -permissions nil)
   (set-marker-insertion-type -output-marker t)

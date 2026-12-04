@@ -782,6 +782,12 @@ This handles the constructs of `egent--header-line-format', since
     (comint-send-input)
     (should-not buffer-undo-list)))
 
+(ert-deftest egent-list-buffers-directory ()
+  (-with-session
+    (should (equal list-buffers-directory default-directory))
+    (should (equal default-directory
+                   (file-name-as-directory temporary-file-directory)))))
+
 (ert-deftest egent-output-without-undo ()
   ;; Output works in buffers where undo is disabled.
   (with-temp-buffer
