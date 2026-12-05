@@ -678,6 +678,7 @@ This handles the constructs of `egent--header-line-format', since
           (progn
             (switch-to-buffer buffer)
             (egent-session-mode)
+            (add-hook 'egent-output-hook #'egent--scroll-to-bottom-maybe nil t)
             (setq default-directory temporary-file-directory)
             (let* ((window (selected-window))
                    (session (egent-acp--session-create
@@ -973,6 +974,66 @@ This handles the constructs of `egent--header-line-format', since
           (egent--toggle-block block)
           (should (string-search "a bold word\nsecond line" (-visible-text)))
           (should-not (string-search "**" (-visible-text))))))))
+
+(ert-deftest egent-collapsed-block-rendered-later ()
+  ;; Rendering the details of a collapsed block, which happens when it
+  ;; is displayed, must not reveal them.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity t))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
+        (egent--update-tool-call
+         session "c1"
+         `((title . "Read docs") (status . "completed")
+           (content . ((:type markdown :text
+                              "<tag>WebFetch</tag>\n\n[a note] and **bold**\n"))))
+         )
+        (should-not (string-search "WebFetch" (-visible-text)))
+        (jit-lock-fontify-now)
+        (should-not (string-search "WebFetch" (-visible-text)))
+        (should-not (string-search "bold" (-visible-text)))))))
+
+(defun -separator-after (block)
+  "Return the visible text of the separator after BLOCK."
+  (let ((separator "")
+        (end (egent--block-end block)))
+    (dotimes (i 2)
+      (unless (invisible-p (+ end i))
+        (setq separator (concat separator (buffer-substring-no-properties
+                                           (+ end i) (+ end i 1))))))
+    separator))
+
+(ert-deftest egent-collapsed-block-keeps-one-blank-line ()
+  ;; One blank line follows a block, whether or not its details were
+  ;; rendered.  The renderer hides the line break after a closing code
+  ;; fence, which must not be the one after the block.
+  (skip-unless (-markdown-available-p))
+  (let ((egent-render-markdown t)
+        (egent-collapse-activity t))
+    (with-temp-buffer
+      (egent-session-mode)
+      (let ((session (egent-acp--session-create :buffer (current-buffer))))
+        (dolist (case '(("a" "plain") ("b" "```console\nX\n```") ("c" nil)))
+          (egent--update-tool-call
+           session (car case)
+           `((title . ,(format "Tool %s" (car case))) (status . "completed")
+             (content . ,(and (cadr case)
+                              (list (list :type 'markdown :text (cadr case))))))))
+        (egent--insert-chunk session 'message "after")
+        (dolist (rendered '(nil t))
+          (when rendered (jit-lock-fontify-now))
+          (dolist (id '("a" "b" "c"))
+            (should (equal (-separator-after (gethash (cons 'tool id) egent--blocks))
+                           "\n\n"))))
+        ;; Expanded too, and the line break after the closing fence,
+        ;; which the renderer hides, adds no blank line of its own.
+        (let ((block (gethash '(tool . "b") egent--blocks)))
+          (egent--toggle-block block)
+          (jit-lock-fontify-now)
+          (should (equal (-separator-after block) "\n\n"))
+          (should (invisible-p (1- (egent--block-end block)))))))))
 
 (ert-deftest egent-render-markdown-code-block-background ()
   ;; The background of code blocks comes from an overlay in the Markdown

@@ -490,7 +490,14 @@ give a file and its old and new contents, and a diff is shown."
             ;; Rendered when displayed.  See `egent--fontify-region'.
             (put-text-property content (point) 'egent-markdown
                                (cons (copy-marker content)
-                                     (point-marker)))))))))
+                                     (point-marker)))
+            ;; The renderer hides the line break after a closing code
+            ;; fence, so provide one, rather than let it hide the one
+            ;; that separates the block from the next.
+            (when (save-excursion
+                    (goto-char (pos-bol))
+                    (looking-at-p "[ \t]*\\(```\\|~~~\\)"))
+              (insert "\n"))))))))
 
 (defun -status-string (status)
   "Return a short indicator for the tool call STATUS, followed by a space.
@@ -734,14 +741,22 @@ be collapsed, which have no toggle button at their start."
                                     (min end (prop-match-end match))
                                     '(invisible nil))))
         (when (-block-hidden block)
-          (goto-char start)
-          (move-to-column fill-column)
-          (let ((from (point)))
-            (while (< from end)
-              (let ((to (next-single-property-change from 'invisible nil end)))
-                (unless (get-text-property from 'invisible)
-                  (put-text-property from to 'invisible 'egent-hidden))
-                (setq from to)))))))))
+          (-hide-block-body block))))))
+
+(defun -hide-block-body (block)
+  "Make the text of BLOCK after its first line invisible.
+Leave alone the text that is invisible already, such as Markdown markup."
+  (let ((inhibit-read-only t)
+        (end (-block-end block)))
+    (save-excursion
+      (goto-char (-block-start block))
+      (move-to-column fill-column)
+      (let ((from (point)))
+        (while (< from end)
+          (let ((to (next-single-property-change from 'invisible nil end)))
+            (unless (get-text-property from 'invisible)
+              (put-text-property from to 'invisible 'egent-hidden))
+            (setq from to)))))))
 
 (defun -set-block-hidden (block hidden)
   "Collapse BLOCK if HIDDEN, else expand it."
@@ -919,7 +934,12 @@ shares the text and so the text properties."
                             (unless (memq face (ensure-list
                                                 (get-text-property from 'face)))
                               (add-face-text-property from run-end face t))
-                            (setq from run-end))))))))))
+                            (setq from run-end)))))))))
+            ;; Fontifying removed the invisibility of a collapsed block.
+            (when-let* ((block (get-text-property pos 'egent-block))
+                        (_ (-block-hidden block)))
+              (with-silent-modifications
+                (-hide-block-body block))))
           (setq pos next)))))
   nil)
 
