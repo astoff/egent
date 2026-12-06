@@ -452,6 +452,89 @@ This handles the constructs of `egent--header-line-format', since
                                      (buffer-string))))
         (delete-file file)))))
 
+(defun -abbreviated-prompts ()
+  "Return the abbreviated prompts of the buffer, as (HIDDEN-TEXT . DISPLAY)."
+  (let (result)
+    (dolist (ov (overlays-in (point-min) (point-max)))
+      (when (eq (overlay-get ov 'category) 'egent--abbreviate-prompt)
+        (push (cons (buffer-substring-no-properties (overlay-start ov)
+                                                    (overlay-end ov))
+                    (overlay-get ov 'display))
+              result)))
+    (sort result (lambda (a b) (string< (car a) (car b))))))
+
+(ert-deftest egent-abbreviate-prompts ()
+  ;; A long prompt is abbreviated once sent, and can be expanded again.
+  ;; The same goes for the prompts of a replayed session.  Lines are
+  ;; screen lines.  The hidden text starts at the end of the last line to
+  ;; keep, and the note is displayed on a line of its own.
+  (save-window-excursion
+    (let ((egent-abbreviate-prompts '(3 . 2))
+          (egent-collapse-activity nil)
+          (buffer (generate-new-buffer " *egent-abbreviate*")))
+      (unwind-protect
+          (progn
+            (switch-to-buffer buffer)
+            (egent-session-mode)
+            (let ((session (egent-acp--session-create :buffer buffer)))
+              (setq-local egent--session session)
+              (egent--update-prompt)
+              ;; Short prompts stay as they are.
+              (-send "one\ntwo\nthree" t)
+              (should-not (-abbreviated-prompts))
+              ;; Long ones are abbreviated, to the lines to keep and a note.
+              (-send "one\ntwo\nthree\nfour\nfive" t)
+              (should (equal (-abbreviated-prompts)
+                             '(("\nthree\nfour\nfive" . "[4 more lines]"))))
+              ;; So are those that wrap.
+              (let ((long (mapconcat #'identity
+                                     (make-list 40 "wordy") " ")))
+                (-send long t)
+                (should (= (length (-abbreviated-prompts)) 2))
+                (should (string-match-p
+                         "\\`\\[[0-9]+ more lines\\]\\'"
+                         (cdr (car (last (-abbreviated-prompts)))))))
+              ;; Expanding shows the whole prompt.
+              (goto-char (overlay-start (car (overlays-in (point-min) (point-max)))))
+              (let ((ov (car (overlays-in (point-min) (point-max)))))
+                (goto-char (overlay-start ov))
+                (should (eq (lookup-key (get-char-property (point) 'keymap)
+                                        (kbd "RET"))
+                            #'egent--expand-prompt))
+                (egent--expand-prompt nil))
+              (should (= (length (-abbreviated-prompts)) 1))
+              ;; Prompts that are blocks.
+              (egent--insert-chunk session 'user "a\nb\nc\nd\ne\nf")
+              (egent--finalize-last-block)
+              (should (member '("\nc\nd\ne\nf" . "[5 more lines]")
+                              (-abbreviated-prompts)))))
+        (kill-buffer buffer)))))
+
+(ert-deftest egent-abbreviate-prompts-disabled ()
+  (let ((egent-abbreviate-prompts nil))
+    (with-temp-buffer
+      (egent-session-mode)
+      (setq-local egent--session (egent-acp--session-create :buffer (current-buffer)))
+      (egent--update-prompt)
+      (-send "1\n2\n3\n4\n5\n6\n7\n8\n9" t)
+      (should-not (-abbreviated-prompts)))))
+
+(ert-deftest egent-yank-removes-text-properties ()
+  ;; Yanked text, say from an agent message, loses `face' and
+  ;; `font-lock-face', so that it does not look like the output.  Other
+  ;; properties are kept, except for those that `yank-excluded-properties'
+  ;; removes everywhere.
+  (with-temp-buffer
+    (egent-session-mode)
+    (goto-char (point-max))
+    (let ((start (point)))
+      (insert-for-yank (propertize "yanked" 'face 'bold 'font-lock-face 'bold
+                                   'egent-block 'x))
+      (should (equal (buffer-substring-no-properties start (point)) "yanked"))
+      (should-not (get-text-property start 'face))
+      (should-not (get-text-property start 'font-lock-face))
+      (should (eq (get-text-property start 'egent-block) 'x)))))
+
 (ert-deftest egent-list-sessions ()
   ;; The list is printed in futur continuations, which don't see `let'
   ;; bindings, so set the global value too.

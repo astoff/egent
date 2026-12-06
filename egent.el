@@ -138,6 +138,15 @@ are always shown.  Clicking the icon of a block toggles its details."
                  (const :tag "Always" t)
                  (const :tag "All but the latest" butlast)))
 
+(defcustom egent-abbreviate-prompts nil
+  "Whether to abbreviate long prompts after submission.
+If non-nil, it should be a cons (LIMIT . KEEP).
+A prompt longer than LIMIT lines is truncated after KEEP lines."
+  :type '(choice (const :tag "Don't abbreviate" nil)
+                 (cons :tag "Abbreviate when"
+                  (natnum :tag "Prompt longer than" 7)
+                  (natnum :tag "Number of lines to keep" 5))))
+
 (defcustom egent-render-markdown t
   "Whether to render the Markdown text of agent messages.
 Rendering uses `markdown-ts-mode' and needs the tree-sitter grammars
@@ -508,6 +517,52 @@ Return nil if STATUS is nil or unknown."
                       ((or "pending" "in_progress") 'egent-status-in-progress))))
     (concat (icon-string icon) " ")))
 
+;; The category of the overlays of abbreviated prompts.
+(put '-abbreviate-prompt 'before-string "\n")
+(put '-abbreviate-prompt 'evaporate t)
+(put '-abbreviate-prompt 'keymap
+     (define-keymap
+       "RET" #'-expand-prompt
+       "<mouse-2>" #'-expand-prompt))
+(put '-abbreviate-prompt 'face '(button default))
+(put '-abbreviate-prompt 'mouse-face 'highlight)
+(put '-abbreviate-prompt 'follow-link t)
+(put '-abbreviate-prompt 'help-echo "RET: show the whole prompt")
+
+(defun -expand-prompt (event)
+  "Show the lines of the abbreviated prompt at point, or where EVENT is."
+  (interactive (list last-input-event))
+  (let ((pos (if (mouse-event-p event)
+                 (posn-point (event-start event))
+               (point))))
+    (dolist (ov (overlays-at pos))
+      (when (eq (overlay-get ov 'category) '-abbreviate-prompt)
+        (delete-overlay ov)))))
+
+(defun -abbreviate-prompt (start end)
+  "Abbreviate the prompt text between START and END.
+If `egent-abbreviate-prompts' says so, hide the lines after the ones to
+keep, replacing them with a button that shows them again.  Lines are
+screen lines, as displayed in a window showing the buffer."
+  (pcase egent-abbreviate-prompts
+    (`(,limit . ,keep)
+     (let* ((window (get-buffer-window nil t))
+            ;; The first line also holds the prompt string.
+            (bol (save-excursion (goto-char start) (pos-bol))))
+       (when (> (count-screen-lines bol end nil window) limit)
+         (let ((hidden (save-excursion
+                         (goto-char bol)
+                         (vertical-motion keep window)
+                         (skip-chars-backward " \t\n")
+                         (point))))
+           (when (< start hidden end)
+             (let ((ov (make-overlay hidden end nil t)))
+               (overlay-put ov 'category '-abbreviate-prompt)
+               (overlay-put ov 'display
+                            (format "[%d more lines]"
+                                    (count-screen-lines
+                                     hidden end nil window)))))))))))
+
 (defun -insert-block (block)
   "Insert the text displaying BLOCK at point."
   (let ((start (point)))
@@ -520,9 +575,11 @@ Return nil if STATUS is nil or unknown."
          (-insert-label "Thinking")
          (-insert-body .text 'egent-thought))
         ('user
-         (insert (-prompt-string)
-                 (propertize (string-trim-right .text)
-                             'face 'comint-highlight-input)))
+         (insert (-prompt-string))
+         (let ((text-start (point)))
+           (insert (propertize (string-trim-right .text)
+                               'face 'comint-highlight-input))
+           (-abbreviate-prompt text-start (point))))
         ('tool
          (-insert-toggle block)
          (when-let* ((status (-status-string .status)))
@@ -1271,6 +1328,7 @@ the previous prompts."
   "Send INPUT, typed at the prompt, to the current session.
 This is the `comint-input-sender' of `egent-session-mode'."
   (let ((inhibit-read-only t))
+    (-abbreviate-prompt comint-last-input-start (1- comint-last-input-end))
     ;; Comint has inserted a newline after the input; make that a
     ;; blank line before the new prompt.
     (save-excursion
@@ -1404,7 +1462,7 @@ To be used as :filter property of a menu item."
   "C-c C-a" #'egent-answer
   "C-c C-s" #'egent-set-option
   "C-c C-r" #'egent-rename-session
-  "C-c C-k" #'egent-quit)
+  "C-c C-d" #'egent-quit)
 
 (define-derived-mode egent-session-mode comint-mode "Egent"
   "Major mode for conversing with a coding agent.
@@ -1436,6 +1494,8 @@ Prompts sent while the agent is working are queued.
               jit-lock-contextually nil)
   (jit-lock-register #'-fontify-region)
   (add-hook 'completion-at-point-functions #'-completion-at-point nil t)
+  (make-local-variable 'yank-excluded-properties)
+  (cl-pushnew 'face yank-excluded-properties)
   (visual-line-mode 1)
   ;; As in ielm, a process provides the process mark and the
   ;; machinery behind `comint-send-input'.  The actual communication
