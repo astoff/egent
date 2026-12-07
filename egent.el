@@ -231,21 +231,62 @@ if the grammars are missing."
   "Icon of a pending or running tool call in session buffers."
   :version "0.1")
 
-(defvar egent-log-buffer nil
-  "Name of a buffer where backends log their traffic, or nil for no logging.")
-
-(defun -log (format-string &rest args)
-  "Log a message to `egent-log-buffer', if non-nil.
-The message is formed by calling `format' with FORMAT-STRING and ARGS."
-  (when egent-log-buffer
-    (with-current-buffer (get-buffer-create egent-log-buffer)
-      (save-excursion
-        (goto-char (point-max))
-        (insert (format-time-string "[%T] ")
-                (apply #'format format-string args)
-                ?\n)))))
+(defcustom egent-logging-level 0
+  "How much Egent logs, a number between 0 and 4.
+The levels are 0 for nothing, 1 for errors, 2 for warnings, 3 for
+informational messages and 4 for debugging information, which includes
+the traffic with the agents.  Each level includes the previous ones.
+The messages go to the buffer \"*egent-log*\"."
+  :type '(choice (const :tag "Nothing" 0)
+                 (const :tag "Errors" 1)
+                 (const :tag "Warnings" 2)
+                 (const :tag "Information" 3)
+                 (const :tag "Debugging" 4))
+  :safe (lambda (value) (and (integerp value) (<= 0 value 4))))
 
 ;;; Helpers
+
+(defun -log-message (name format-string args)
+  "Write a message to the log buffer, with the level NAME.
+The message is formed by calling `format' with FORMAT-STRING and ARGS.
+See `egent-logging-level'."
+  (with-current-buffer (let ((bufname "*egent-log*"))
+                         (or (get-buffer bufname)
+                             (with-current-buffer (get-buffer-create bufname)
+                               (setq buffer-undo-list t truncate-lines t)
+                               (current-buffer))))
+    (save-excursion
+      (goto-char (point-max))
+      (insert (format-time-string "[%T] ") name ": "
+              (let ((print-escape-newlines t))
+                (apply #'format format-string args))
+              ?\n))))
+
+(defmacro -log-error (format-string &rest args)
+  "Log an error, with `format' and FORMAT-STRING and ARGS, at level 1.
+Like the other logging macros, it does not evaluate ARGS unless
+`egent-logging-level' allows the message."
+  (declare (indent 1) (debug t))
+  `(when (>= egent-logging-level 1)
+     (-log-message "error" ,format-string (list ,@args))))
+
+(defmacro -log-warning (format-string &rest args)
+  "Log a warning, with `format' and FORMAT-STRING and ARGS, at level 2."
+  (declare (indent 1) (debug t))
+  `(when (>= egent-logging-level 2)
+     (-log-message "warning" ,format-string (list ,@args))))
+
+(defmacro -log-info (format-string &rest args)
+  "Log information, with `format' and FORMAT-STRING and ARGS, at level 3."
+  (declare (indent 1) (debug t))
+  `(when (>= egent-logging-level 3)
+     (-log-message "info" ,format-string (list ,@args))))
+
+(defmacro -log-debug (format-string &rest args)
+  "Log debugging information, with `format' and FORMAT-STRING and ARGS, at level 4."
+  (declare (indent 1) (debug t))
+  `(when (>= egent-logging-level 4)
+     (-log-message "debug" ,format-string (list ,@args))))
 
 (defun -expand-command (wrapper command args)
   "Compute the actual command to use to create a subprocess.
@@ -1716,8 +1757,8 @@ completion and then looks up the chosen one."
                         (-futur-call (lambda ()
                                        (-provider-sessions provider (cdr key))))
                         (lambda (err)
-                          (-log "Listing the sessions of %s failed: %s"
-                                provider (error-message-string err))
+                          (-log-error "Listing the sessions of %s failed: %s"
+                                      provider (error-message-string err))
                           nil))))
          (setq -saved-sessions-cache
                `(,key ,(let ((current-time-list nil)) (current-time))
@@ -2071,8 +2112,8 @@ provider as its answer comes in."
          (lambda (sessions)
            (-update-saved-sessions buffer name sessions))
          (lambda (err)
-           (-log "Listing the sessions of %s failed: %s"
-                 name (error-message-string err))
+           (-log-error "Listing the sessions of %s failed: %s"
+                       name (error-message-string err))
            (-update-saved-sessions buffer name nil t)))))
     (force-mode-line-update)))
 

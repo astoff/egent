@@ -190,7 +190,7 @@ COMMAND, for example \"auth status\", \"auth login\" or \"mcp list\"."
     (unless (process-live-p proc)
       (error "Claude Code is not running"))
     (let ((line (json-serialize object)))
-      (egent--log "send %s: %s" (egent--session-id session) line)
+      (egent--log-debug "send %s: %s" (egent--session-id session) line)
       (process-send-string proc line)
       (process-send-string proc "\n"))))
 
@@ -229,7 +229,7 @@ RESPONSE is an alist, or the string describing an error."
                               `((subtype . "success")
                                 (request_id . ,id)
                                 (response . ,response))))))
-    (error (egent--log "Could not respond to request %s: %S" id err))))
+    (error (egent--log-error "Could not respond to request %s: %S" id err))))
 
 ;;; Helpers
 
@@ -665,18 +665,6 @@ ID is the id of the control request."
         (futur-deliver-failure
          futur (list 'error (format "%s" (or .response.error "Request failed"))))))))
 
-(defmacro -with-error-report (session &rest body)
-  "Run BODY, reporting errors in the buffer of SESSION."
-  (declare (indent 1) (debug t))
-  (let ((err (gensym "err")))
-    `(condition-case-unless-debug ,err
-         (progn ,@body)
-       (error
-        (egent--log "Error handling a message: %S" ,err)
-        (egent--notice ,session (format "Error handling a message from the agent: %s"
-                                        (error-message-string ,err))
-                       'egent-error)))))
-
 (defun -handle-frame (session frame)
   "Handle FRAME, a message from Claude Code in SESSION."
   (let-alist frame
@@ -698,42 +686,39 @@ ID is the id of the control request."
        (when-let* ((futur (gethash .request_id (-session-permissions session))))
          (futur-deliver-value futur nil)))
       ((or "rate_limit_event" "keep_alive" "tool_progress" "streamlined_text"))
-      (_ (egent--log "Unhandled message: %S" frame)))))
+      (_ (egent--log-warning "Unhandled message: %S" frame)))))
 
 (defun -process-filter (session proc output)
   "Handle OUTPUT of the process PROC of SESSION, which may end mid-line.
-OUTPUT is added to the buffer of the process.  The process mark is at
-the start of the first line not looked at yet.  Complete lines that
-start with a brace are JSON messages: they are removed from the buffer
-and handled.  The other lines, from the standard error of the process,
-stay in the buffer."
+OUTPUT is added to the buffer of the process, which holds the text of
+the line being received.  Complete lines that start with a brace are
+JSON messages, which are handled.  The other lines, from the standard
+error of the process, are logged.  Either way, they are removed from the
+buffer."
   (when (buffer-live-p (process-buffer proc))
     (with-current-buffer (process-buffer proc)
-      (let ((mark (process-mark proc)))
-        (save-excursion
-          (goto-char (point-max))
-          (insert output))
-        (goto-char mark)
-        (while (search-forward "\n" nil t)
-          (let ((start (marker-position mark))
-                (end (point)))
-            (if (eq (char-after start) ?{)
-                (let ((frame (progn
-                               (when egent-log-buffer
-                                 (egent--log "recv %s: %s" (egent--session-id session)
-                                             (buffer-substring-no-properties
-                                              start (1- end))))
-                               (-with-error-report session
-                                 (goto-char start)
-                                 (json-parse-buffer :object-type 'alist
-                                                    :null-object nil
-                                                    :false-object nil)))))
-                  (delete-region start end)
-                  (when frame
-                    (-with-error-report session
-                      (-handle-frame session frame))))
-              (set-marker mark end))
-            (goto-char mark)))))))
+      (goto-char (point-max))
+      (insert output)
+      (goto-char (point-min))
+      (while-let ((end (pos-eol))
+                  (_ (char-after end)))
+        (if (not (eq (char-after (point-min)) ?\{))
+            (egent--log-info "stderr %s: %s"
+              (egent--session-id session)
+              (buffer-substring-no-properties (point-min) end))
+          (egent--log-debug "recv %s: %s"
+            (egent--session-id session)
+            (buffer-substring-no-properties (point-min) end))
+          (condition-case err
+              (-handle-frame session (json-parse-buffer :object-type 'alist
+                                                        :null-object nil
+                                                        :false-object nil))
+            (t (egent--log-error "Error handling a message: %S" err)
+               (egent--notice session
+                              (format "Error handling a message from the agent: %s"
+                                      (error-message-string err))
+                              'egent-error))))
+        (delete-region (point-min) (1+ end))))))
 
 ;;; Python scripts
 
@@ -858,7 +843,7 @@ standard error."
                       (list "--model" model)))))
          (buffer (generate-new-buffer " *egent-claude*"))
          (default-directory (egent--session-directory session)))
-    (egent--log "Starting %S" command)
+    (egent--log-info "Starting %S" command)
     (with-current-buffer buffer
       (setq-local buffer-undo-list t))
     (setf (-session-process session)

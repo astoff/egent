@@ -75,33 +75,39 @@ See `egent--backend-call'."
 (defun -request (session request)
   "Send REQUEST, as made by the acp.el constructors, to the agent of SESSION.
 Return a futur of the result."
-  (-client-request (-session-client session) request))
+  (-client-request (-session-client session) request (egent--session-id session)))
 
-(defun -client-request (client request)
+(defun -client-request (client request label)
   "Send REQUEST, as made by the acp.el constructors, with acp.el CLIENT.
-Return a futur of the result."
+LABEL identifies the session in the log.  Return a futur of the result."
   (futur-new
    (lambda (futur)
      (condition-case err
-         (acp-send-request
-          :client client
-          :request request
-          :on-success (lambda (result) (futur-deliver-value futur result))
-          :on-failure (lambda (error)
-                        (futur-deliver-failure
-                         futur (list 'error (-error-message error)))))
+         (progn
+           (egent--log-debug "send %s: %S" label request)
+           (acp-send-request
+            :client client
+            :request request
+            :on-success (lambda (result)
+                          (egent--log-debug "recv %s: %S" label result)
+                          (futur-deliver-value futur result))
+            :on-failure (lambda (error)
+                          (egent--log-debug "recv %s: %S" label error)
+                          (futur-deliver-failure
+                           futur (list 'error (-error-message error))))))
        (error (futur-deliver-failure futur err)))
      nil)))
 
 (defun -respond (session id &optional result error)
   "Respond to the agent's request ID in SESSION with RESULT or ERROR."
   (condition-case err
-      (acp-send-response :client (-session-client session)
-                         :response `((:request-id . ,id)
-                                     ,@(if error
-                                           `((:error . ,error))
-                                         `((:result . ,result)))))
-    (error (egent--log "Could not respond to request %s: %S" id err))))
+      (let ((response `((:request-id . ,id)
+                        ,@(if error
+                              `((:error . ,error))
+                            `((:result . ,result))))))
+        (egent--log-debug "send %s: %S" (egent--session-id session) response)
+        (acp-send-response :client (-session-client session) :response response))
+    (error (egent--log-error "Could not respond to request %s: %S" id err))))
 
 ;;; Session state
 
@@ -251,7 +257,7 @@ Then show the tool call.  Return the tool call id."
                                           (cons .cost.amount .cost.currency)))))
       ("session_info_update"
        (when .title (egent--update-info session :title .title)))
-      (_ (egent--log "Unhandled session update: %S" update)))))
+      (_ (egent--log-warning "Unhandled session update: %S" update)))))
 
 (defun -handle-notification (session notification)
   "Handle an incoming NOTIFICATION from the agent of SESSION."
@@ -264,7 +270,10 @@ Then show the tool call.  Return the tool call id."
        (-handle-update session .params.update))
       ("auth/status_update"
        (setf (-session-auth-status session) .params))
-      (_ (egent--log "Unhandled notification: %S" notification)))))
+      ;; claude-agent-acp's interim version of the above, with the same
+      ;; information.
+      ("_auth/status_update")
+      (_ (egent--log-warning "Unhandled notification: %S" notification)))))
 
 (defun -permission-options (options)
   "Convert the ACP permission OPTIONS for `egent--request-permission'."
@@ -324,7 +333,7 @@ Then show the tool call.  Return the tool call id."
     `(condition-case-unless-debug ,err
          (progn ,@body)
        (error
-        (egent--log "Error handling a message: %S" ,err)
+        (egent--log-error "Error handling a message: %S" ,err)
         (egent--notice ,session (format "Error handling a message from the agent: %s"
                                   (error-message-string ,err))
                  'egent-error)))))
@@ -349,17 +358,21 @@ PROVIDER is an element of `egent-providers', (NAME . PLIST)."
     (acp-subscribe-to-notifications
      :client client :buffer buffer
      :on-notification (lambda (n)
+                        (egent--log-debug "recv %s: %S" (egent--session-id session) n)
                         (-with-error-report session
                           (-handle-notification session n))))
     (acp-subscribe-to-requests
      :client client :buffer buffer
      :on-request (lambda (r)
+                   (egent--log-debug "recv %s: %S" (egent--session-id session) r)
                    (-with-error-report session
                      (-handle-request session r))))
     (acp-subscribe-to-errors
      :client client :buffer buffer
-     :on-error (lambda (e) (egent--log "%s stderr: %s" (car (egent--session-provider session))
-                                 (string-trim-right (or (alist-get 'message e) "")))))
+     :on-error (lambda (e) (egent--log-info "stderr %s: %s"
+                                            (egent--session-id session)
+                                            (string-trim-right
+                                             (or (alist-get 'message e) "")))))
     client))
 
 (defun -watch-process (session)
@@ -461,7 +474,8 @@ futur of the response."
                              :protocol-version -protocol-version
                              :client-info '((name . "egent")
                                             (title . "Egent")
-                                            (version . "0"))))))
+                                            (version . "0")))
+                            provider)))
        ;; The capability is an empty object, which parses as nil.
        (if (not (assq 'list (alist-get 'sessionCapabilities
                                        (alist-get 'agentCapabilities init))))
@@ -470,7 +484,8 @@ futur of the response."
            (futur-let* ((result <- (-client-request
                                     client
                                     (acp-make-session-list-request
-                                     :cwd directory :cursor cursor)))
+                                     :cwd directory :cursor cursor)
+                                    provider))
                         (sessions
                          (append sessions
                                  (mapcar (lambda (s)
@@ -498,17 +513,18 @@ futur of the response."
     (alist-get 'stopReason result)))
 
 (cl-defmethod egent--session-cancel ((session -session))
-  (acp-send-notification
-   :client (-session-client session)
-   :notification (acp-make-session-cancel-notification
-                  :session-id (egent--session-id session))))
+  (let ((notification (acp-make-session-cancel-notification
+                       :session-id (egent--session-id session))))
+    (egent--log-debug "send %s: %S" (egent--session-id session) notification)
+    (acp-send-notification :client (-session-client session)
+                           :notification notification)))
 
 (cl-defmethod egent--session-set-mode ((session -session) mode-id)
   (if (egent--session-modes session)
       (futur-let* ((_ <- (-request session
-                                       (acp-make-session-set-mode-request
-                                        :session-id (egent--session-id session)
-                                        :mode-id mode-id))))
+                                   (acp-make-session-set-mode-request
+                                    :session-id (egent--session-id session)
+                                    :mode-id mode-id))))
         (egent--update-info session :mode mode-id))
     ;; Some agents offer modes as a config option instead.
     (let ((option (or (egent--option session "mode")
@@ -521,10 +537,10 @@ futur of the response."
 
 (cl-defmethod egent--session-set-option ((session -session) option-id value)
   (futur-let* ((result <- (-request session
-                                        (acp-make-session-set-config-option-request
-                                         :session-id (egent--session-id session)
-                                         :config-id option-id
-                                         :value value))))
+                                    (acp-make-session-set-config-option-request
+                                     :session-id (egent--session-id session)
+                                     :config-id option-id
+                                     :value value))))
     (when-let* ((options (alist-get 'configOptions result)))
       (egent--update-info session :options (-parse-options options)))))
 

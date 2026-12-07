@@ -41,7 +41,9 @@ command to put in front of that, as for `:wrapper'."
 (defmacro -with-claude-session (&rest body)
   "Run BODY in the buffer of a new session with the fake Claude Code."
   (declare (indent 0) (debug t))
-  `(let* ((egent-providers `((fake :backend claude ,@(-fake-properties))))
+  `(let* ((egent-logging-level 3)
+          (_ (when (get-buffer "*egent-log*") (kill-buffer "*egent-log*")))
+          (egent-providers `((fake :backend claude ,@(-fake-properties))))
           (buffer (egent--new-session 'fake temporary-file-directory))
           (-session (buffer-local-value 'egent--session buffer)))
      (unwind-protect
@@ -52,8 +54,8 @@ command to put in front of that, as for `:wrapper'."
          (kill-buffer buffer)))))
 
 (defun -stderr ()
-  "Return what the fake Claude Code wrote to its standard error."
-  (with-current-buffer (process-buffer (egent-claude--session-process -session))
+  "Return what the fake Claude Code wrote to its standard error, as logged."
+  (with-current-buffer "*egent-log*"
     (buffer-string)))
 
 (defun -answer (name)
@@ -218,7 +220,9 @@ command to put in front of that, as for `:wrapper'."
         (kill-buffer buffer)))))
 
 (ert-deftest egent-claude-thinking-display-config ()
-  (let* ((egent-providers `((fake :backend claude :thinking-display nil
+  (let* ((egent-logging-level 3)
+         (_ (when (get-buffer "*egent-log*") (kill-buffer "*egent-log*")))
+         (egent-providers `((fake :backend claude :thinking-display nil
                                   ,@(-fake-properties))))
          (buffer (egent--new-session 'fake temporary-file-directory))
          (-session (buffer-local-value 'egent--session buffer)))
@@ -244,7 +248,7 @@ command to put in front of that, as for `:wrapper'."
     (-wait (lambda () (eq (egent--session-status -session) 'dead)))
     (let ((text (-visible-text)))
       (should (string-match-p "Agent terminated" text))
-      (should (string-match-p "fatal: dying" text)))))
+      (should (string-match-p "fatal: dying" (-stderr))))))
 
 (ert-deftest egent-claude-missing-command ()
   (let* ((egent-providers '((nope :backend claude

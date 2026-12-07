@@ -926,7 +926,7 @@ Return a futur of the stop reason."
                     nil)
                   (lambda (err)
                     (setf (-session-polling session) nil)
-                    (egent--log "T3 polling failed: %s" (error-message-string err))
+                    (egent--log-error "T3 polling failed: %s" (error-message-string err))
                     (-schedule session)
                     nil)))))
 
