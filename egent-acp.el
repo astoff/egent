@@ -329,16 +329,22 @@ Then show the tool call.  Return the tool call id."
                                   (error-message-string ,err))
                  'egent-error)))))
 
+(defun -provider-command (provider)
+  "Return the command line to start the agent of PROVIDER.
+PROVIDER is an element of `egent-providers', (NAME . PLIST)."
+  (let ((config (cdr provider)))
+    (egent--expand-command (plist-get config :wrapper)
+                           (or (plist-get config :command)
+                               (user-error "Provider %s has no :command"
+                                           (car provider)))
+                           nil)))
+
 (defun -make-client (session)
   "Create the acp.el client of SESSION and subscribe to its messages."
-  (let* ((config (cdr (egent--session-provider session)))
-         (command (or (plist-get config :command)
-                      (user-error "Provider %s has no :command"
-                                  (car (egent--session-provider session)))))
+  (let* ((command (-provider-command (egent--session-provider session)))
          (buffer (egent--session-buffer session))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command)
-                                  :environment-variables (plist-get config :environment)
                                   :context-buffer buffer)))
     (acp-subscribe-to-notifications
      :client client :buffer buffer
@@ -445,12 +451,9 @@ futur of the response."
 ;;;###autoload
 (defun -list-sessions (provider directory)
   "Return a futur of the sessions saved by PROVIDER in DIRECTORY."
-  (let* ((config (cdr (assq provider egent-providers)))
-         (command (plist-get config :command))
+  (let* ((command (-provider-command (assq provider egent-providers)))
          (client (acp-make-client :command (car command)
-                                  :command-params (cdr command)
-                                  :environment-variables
-                                  (plist-get config :environment))))
+                                  :command-params (cdr command))))
     (futur-bind
      (futur-let* ((init <- (-client-request
                             client

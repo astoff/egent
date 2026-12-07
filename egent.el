@@ -33,6 +33,7 @@
 ;; Backends:
 ;; - `egent-acp' talks to any ACP agent, such as claude-agent-acp,
 ;;   pi-acp, codex-acp or gemini.
+;; - `egent-claude' talks to Claude Code directly, in its streaming mode.
 ;; - `egent-t3' drives threads of a T3 Code server.
 ;;
 ;; Entry points: `egent-find-session' starts a session,
@@ -70,9 +71,10 @@
 Each element has the form (NAME . PLIST), where NAME is a symbol.
 PLIST can contain the following keys:
 
-  :backend      The backend symbol, `acp' or `t3'.
+  :backend      The backend symbol, `acp', `claude' or `t3'.
   :command      For ACP agents, the command line as a list of strings.
-  :environment  A list of \"VAR=VALUE\" strings for the agent process.
+  :wrapper      A command to put in front of the commands Egent runs for
+                this provider, overriding `egent-command-wrapper'.
   :mode         The id of a mode to switch to when the session starts.
   :options      An alist of (ID . VALUE) config options to set when the
                 session starts, for example ((\"model\" . \"haiku\")).
@@ -81,7 +83,8 @@ Backends can recognize further keys; see for example `egent-t3'.
 The customization interface offers ready-made PLISTs for some agents."
   :type '(alist :key-type (symbol :tag "Name")
                 :value-type
-                (choice (const :tag "Claude" (:backend acp :command ("claude-agent-acp")))
+                (choice (const :tag "Claude via ACP" (:backend acp :command ("claude-agent-acp")))
+                        (const :tag "Claude via SDK" (:backend claude))
                         (const :tag "Pi" (:backend acp :command ("pi-acp")))
                         (const :tag "Codex" (:backend acp :command ("codex-acp")))
                         (const :tag "Gemini"
@@ -105,6 +108,23 @@ from."
   :safe (lambda (value)
           (or (symbolp value)
               (and (proper-list-p value) (all #'symbolp value)))))
+
+(defcustom egent-command-wrapper nil
+  "A wrapper applied to all subprocesses created by Egent.
+
+It can be a list, a string, or a function.  A list is prepended to the
+command line to be sent to `make-process'.  A string does the same,
+after being split with `split-string-and-unquote'.  A function receives
+as argument a command list and is supposed to return a modified command
+list.
+
+Alternatively, you can include a :wrapper property in any provider
+definition to override this variable."
+  :type '(choice (const :tag "No wrapper" nil)
+                 (repeat :tag "Command prefix" string)
+                 (string :tag "Command prefix as string")
+                 (function :tag "Function"))
+  :risky t)
 
 (defcustom egent-buffer-name "*%p: %d*"
   "Name of session buffers.
@@ -224,6 +244,26 @@ The message is formed by calling `format' with FORMAT-STRING and ARGS."
         (insert (format-time-string "[%T] ")
                 (apply #'format format-string args)
                 ?\n)))))
+
+;;; Helpers
+
+(defun -expand-command (wrapper command args)
+  "Compute the actual command to use to create a subprocess.
+
+If WRAPPER, COMMAND and ARGS are lists, just concatenate them.
+If WRAPPER or COMMAND is a string, turn it into lists with
+`split-string-and-unquote'.
+If COMMAND is a function, call it with ARGS as arguments, and expect a
+list.
+If WRAPPER is a function, call it with the list obtained from COMMAND
+and ARGS, and use that as final result."
+  (cl-labels ((transform (w v)
+                (cond
+                  ((functionp w) (funcall w v))
+                  ((stringp w) (append (split-string-and-unquote w) v))
+                  (t (append w v)))))
+    (transform (or wrapper egent-command-wrapper)
+               (transform command args))))
 
 ;;; Sessions
 
