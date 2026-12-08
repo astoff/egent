@@ -829,19 +829,19 @@ Return a futur of the thread's last read state, a plist with keys
 (defun -ask (session question)
   "Ask QUESTION, a plist from `t3_pending_request', in SESSION's buffer.
 Return a futur of the answer."
-  (let* ((options (-list (plist-get question :options)))
-         (multiple (eq (plist-get question :multiSelect) t)))
-    (futur-let* ((label <- (egent--request-permission
-                            session
-                            (format "%s: %s" (plist-get question :header)
-                                    (plist-get question :question))
-                            (mapcar (lambda (o)
-                                      (list :id (plist-get o :label)
-                                            :name (plist-get o :label)))
-                                    options))))
-      (unless label
+  (let ((multiple (eq (plist-get question :multiSelect) t)))
+    (futur-let* ((answer <- (egent--ask-question
+                             session
+                             (plist-get question :question)
+                             (mapcar (lambda (o)
+                                       (list :label (plist-get o :label)
+                                             :description (plist-get o :description)))
+                                     (-list (plist-get question :options)))
+                             (plist-get question :header)
+                             multiple)))
+      (unless answer
         (error "Question not answered"))
-      (if multiple (vector label) label))))
+      (if multiple (vconcat answer) answer))))
 
 (defun -answer-questions (session)
   "Ask the pending questions of SESSION's thread and send the answers.

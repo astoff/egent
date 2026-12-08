@@ -226,13 +226,13 @@ if the grammars are missing."
   :version "0.1")
 
 (define-icon egent-status-pending nil
-  '((symbol "○" :face warning)
+  '((symbol "⏸" :face warning)
     (text "[pending]" :face warning))
   "Icon of a pending tool call in session buffers."
   :version "0.1")
 
 (define-icon egent-status-in-progress nil
-  '((symbol "◐" :face warning)
+  '((symbol "▶" :face warning)
     (text "[running]" :face warning))
   "Icon of a running tool call in session buffers."
   :version "0.1")
@@ -452,8 +452,8 @@ Return a futur that completes when the title is set.")
                (:copier nil))
   "A part of the session buffer displaying one item."
   (type nil :documentation "\
-One of `message', `thought', `user', `tool', `plan', `permission' or
-`notice'.")
+One of `message', `thought', `user', `tool', `plan', `permission',
+`question' or `notice'.")
   (id nil :documentation "\
 Key in `egent--blocks', or nil for blocks that are never looked up
 again, such as notices and streamed chunks.")
@@ -482,11 +482,13 @@ tool calls, change by being rendered again, by `egent--redisplay-block'."))
 This is the `line-prefix' of those lines and the `wrap-prefix' of all
 lines of the block.")
 
-(defvar-local -permissions nil
-  "Blocks of the permission requests waiting for an answer, oldest first.")
+(defvar-local -pending-elicitations nil
+  "Blocks of the pending elicitations, oldest first.
+An elicitation is a request of the agent for the user's answer: a
+permission request or a question.")
 
-(defvar-local -permission-count 0
-  "Number of permission requests made in the session, to make block ids.")
+(defvar-local -elicitation-count 0
+  "Number of elicitations made in the session, to make block ids.")
 
 (defvar-keymap -header-map
   :doc "Keymap active on the header of collapsible blocks."
@@ -506,6 +508,39 @@ LABEL gets FACE, or `egent-activity' by default, under its own faces."
     (insert label)
     (put-text-property start (point) 'keymap -header-map)
     (add-face-text-property start (point) (or face 'egent-activity) t)))
+
+(defun -insert-button (label action data help &optional full)
+  "Insert a button showing LABEL in brackets, truncated unless FULL.
+Clicking it calls ACTION with DATA; HELP is its help echo.  Separate it
+from a button right before it."
+  (when (eq (char-before) ?\])
+    (insert ?\s))
+  (let ((start (point)))
+    (insert ?\[ (if full label (truncate-string-to-width label 20 nil nil t)) ?\])
+    (buttonize-region start (point) action data help)))
+
+(defun -insert-option (label action data &optional description)
+  "Insert a line with a button showing LABEL, followed by DESCRIPTION.
+Clicking the button calls ACTION with DATA."
+  (unless (bolp) (insert ?\n))
+  (-insert-button label action data (or description "Answer") t)
+  (when description
+    (let ((start (point)))
+      (insert "  " description)
+      (add-face-text-property start (point) 'egent-activity))))
+
+(defun -insert-choice (choice)
+  "Insert CHOICE, the answer to a request of the agent."
+  (let ((start (point)))
+    (insert "→ " choice)
+    (add-face-text-property start (point) 'egent-activity)))
+
+(defun -insert-answer-hint ()
+  "Insert a hint of the command to answer a request of the agent."
+  (let ((start (point)))
+    (insert (substitute-command-keys
+             "  (or \\<egent-session-mode-map>\\[egent-answer])"))
+    (add-face-text-property start (point) 'egent-activity)))
 
 (defun -insert-body (text &optional face)
   "Insert TEXT as the details of a block, after its first line.
@@ -694,29 +729,38 @@ screen lines, as displayed in a window showing the buffer."
          (add-face-text-property start (1- (point)) 'egent-permission)
          (insert .title ?\n)
          (if .choice
-             (let ((choice-start (point)))
-               (insert "→ " .choice)
-               (add-face-text-property choice-start (point) 'egent-activity))
-           (let (start)
-             (dolist (option .options)
-               (when start (insert ?\s))
-               (setq start (point))
-               (insert ?\[
-                       (truncate-string-to-width (plist-get option :name)
-                                                 20 nil nil t)
-                       ?\])
-               (buttonize-region start (point) #'-permission-button
-                                 (cons block (plist-get option :id))
-                                 (format "Answer “%s”" (plist-get option :name)))))
-           (let ((start (point)))
-             (insert (substitute-command-keys
-                      "  (or \\<egent-session-mode-map>\\[egent-answer])"))
-             (add-face-text-property start (point) 'egent-activity)))))
+             (-insert-choice .choice)
+           (dolist (option .options)
+             (-insert-button (plist-get option :name) #'-permission-button
+                             (cons block (plist-get option :id))
+                             (format "Answer “%s”" (plist-get option :name))))
+           (-insert-answer-hint))))
+      ('question
+       (let-alist data
+         (insert (if .header (format "Question (%s):" .header) "Question:"))
+         (add-face-text-property start (point) 'egent-permission)
+         (insert ?\s .title ?\n)
+         (if .choice
+             (-insert-choice .choice)
+           (dolist (option .options)
+             (let ((label (plist-get option :label)))
+               (-insert-option (if .multiple
+                                   (concat (if (member label .selected) "✓ " "  ")
+                                           label)
+                                 label)
+                               #'-question-button (cons block label)
+                               (plist-get option :description))))
+           (-insert-option "Other…" #'-question-button (list block)
+                           "Type an answer")
+           (when .multiple
+             (-insert-option "Done" #'-question-done-button block
+                             "Answer with the selected options"))
+           (-insert-answer-hint))))
       ('notice
        (let-alist data
          (insert .text)
          (add-face-text-property start (point) (or .face 'egent-notice)))))
-    (when (memq (-block-type block) '(thought tool plan permission))
+    (when (memq (-block-type block) '(thought tool plan permission question))
       ;; Continuation lines, wrapped or not, are indented.
       (add-text-properties (1+ start) (point)
                            `(wrap-prefix ,-block-prefix
@@ -1202,6 +1246,25 @@ Each entry is a plist with keys :content and :status, as in ACP."
       (-add-block 'plan (list (cons 'entries entries)) 'plan))
     nil))
 
+(defun -add-elicitation (session type data message)
+  "Show a request of the agent of SESSION that waits for the user's answer.
+TYPE is the block type, `permission' or `question', and DATA the block
+data, without the futur.  MESSAGE is the echo area message telling of
+the request, if the session buffer is not visible.  Return a futur that
+completes with the answer, or nil if the request was cancelled."
+  (futur-new
+   (lambda (futur)
+     (-with-session-buffer session
+       (let ((block (-add-block type
+                                `(,@data (futur . ,futur))
+                                (cons 'elicitation (incf -elicitation-count)))))
+         (setq -pending-elicitations (append -pending-elicitations (list block)))
+         (force-mode-line-update)
+         (unless (get-buffer-window (current-buffer) 'visible)
+           (message "%s %s (in buffer %s)"
+                    (car (-session-provider session)) message (buffer-name)))))
+     nil)))
+
 (defun -request-permission (session title options &optional tool-call-id)
   "Ask the user's permission for an action of the agent of SESSION.
 TITLE describes the action.  OPTIONS is a list of plists with keys
@@ -1209,51 +1272,110 @@ TITLE describes the action.  OPTIONS is a list of plists with keys
 of the tool call the request is about, if any.  Return a futur that
 completes with the id of the chosen option, or nil if the request
 was cancelled."
-  (futur-new
-   (lambda (futur)
-     (-with-session-buffer session
-       (when-let* ((tool (and tool-call-id
-                              (gethash (cons 'tool tool-call-id) -blocks))))
-         (-set-block-hidden tool nil))
-       (let ((block (-add-block 'permission
-                                `((title . ,title)
-                                  (options . ,options)
-                                  (futur . ,futur))
-                                (cons 'permission (incf -permission-count)))))
-         (setq -permissions (append -permissions (list block)))
-         (force-mode-line-update)
-         (unless (get-buffer-window (current-buffer) 'visible)
-           (message "%s requests permission: %s (in buffer %s)"
-                    (car (-session-provider session)) title (buffer-name)))))
-     nil)))
+  (-with-session-buffer session
+    (when-let* ((tool (and tool-call-id
+                           (gethash (cons 'tool tool-call-id) -blocks))))
+      (-set-block-hidden tool nil)))
+  (-add-elicitation session 'permission
+                    `((title . ,title) (options . ,options))
+                    (format "requests permission: %s" title)))
 
-(defun -resolve-permission (block option-id)
-  "Answer the permission request of BLOCK with OPTION-ID.
-OPTION-ID nil means the request was cancelled."
+(defun -ask-question (session question options &optional header multiple)
+  "Ask QUESTION to the user on behalf of the agent of SESSION.
+OPTIONS is a list of plists with keys :label and :description, the
+suggested answers; the user can also type an arbitrary answer.  HEADER
+is a short label of the question, or nil.  If MULTIPLE is non-nil, the
+user can choose several options.  Return a futur that completes with
+the answer, a string or, if MULTIPLE, a list of strings, or nil if the
+question was cancelled."
+  (-add-elicitation session 'question
+                    `((title . ,question) (header . ,header)
+                      (options . ,options) (multiple . ,multiple))
+                    (format "asks: %s" question)))
+
+(defun -resolve-elicitation (block answer)
+  "Answer the permission request or question of BLOCK with ANSWER.
+ANSWER is an option id for a permission request, and a string or list
+of strings for a question.  ANSWER nil means the request was cancelled."
   (let* ((data (-block-data block))
          (futur (alist-get 'futur data)))
-    (when (memq block -permissions)
-      (setq -permissions (delq block -permissions))
+    (when (memq block -pending-elicitations)
+      (setq -pending-elicitations (delq block -pending-elicitations))
       (setf (alist-get 'choice (-block-data block))
-            (if option-id
-                (plist-get (seq-find (lambda (o) (equal (plist-get o :id) option-id))
-                                     (alist-get 'options data))
-                           :name)
-              "Cancelled"))
+            (cond ((null answer) "Cancelled")
+                  ((eq (-block-type block) 'question)
+                   (if (listp answer) (string-join answer ", ") answer))
+                  (t (plist-get (seq-find (lambda (o)
+                                            (equal (plist-get o :id) answer))
+                                          (alist-get 'options data))
+                                :name))))
       (-redisplay-block block)
       (force-mode-line-update)
-      (futur-deliver-value futur option-id))))
+      (futur-deliver-value futur answer))))
+
+(defun -check-pending (block)
+  "Signal an error if the request of BLOCK was already answered."
+  (unless (memq block -pending-elicitations)
+    (user-error "This request was already answered")))
 
 (defun -permission-button (data)
   "Answer a permission request; DATA is (BLOCK . OPTION-ID)."
-  (unless (memq (car data) -permissions)
-    (user-error "This request was already answered"))
-  (-resolve-permission (car data) (cdr data)))
+  (-check-pending (car data))
+  (-resolve-elicitation (car data) (cdr data)))
 
-(defun -cancel-permissions ()
-  "Answer all pending permission requests as cancelled."
-  (dolist (block -permissions)
-    (-resolve-permission block nil)))
+(defun -read-answer (block)
+  "Read an answer to the question of BLOCK in the minibuffer.
+The user can choose among the options, or type another answer."
+  (let-alist (-block-data block)
+    (let* ((labels (mapcar (lambda (o) (plist-get o :label)) .options))
+           (completion-extra-properties
+            `(:annotation-function
+              ,(lambda (label)
+                 (when-let* ((option (seq-find (lambda (o)
+                                                 (equal (plist-get o :label) label))
+                                               .options))
+                             (description (plist-get option :description)))
+                   (concat "  " description)))))
+           (prompt (concat .title " ")))
+      (if .multiple
+          (or (completing-read-multiple
+               prompt labels nil nil
+               (when .selected (concat (string-join .selected ", ") ", ")))
+              (user-error "No answer given"))
+        (let ((answer (completing-read prompt labels)))
+          (when (string-empty-p answer)
+            (user-error "No answer given"))
+          answer)))))
+
+(defun -question-button (data)
+  "Choose an option of a question; DATA is (BLOCK . LABEL).
+If the question allows several options, toggle the option instead.
+If LABEL is nil, read the answer in the minibuffer."
+  (pcase-let ((`(,block . ,label) data))
+    (-check-pending block)
+    (let-alist (-block-data block)
+      (cond ((null label) (-resolve-elicitation block (-read-answer block)))
+            ((not .multiple) (-resolve-elicitation block label))
+            (t (setf (alist-get 'selected (-block-data block))
+                     (if (member label .selected)
+                         (remove label .selected)
+                       ;; Keep the order of the options.
+                       (seq-filter (lambda (l) (or (equal l label) (member l .selected)))
+                                   (mapcar (lambda (o) (plist-get o :label))
+                                           .options))))
+               (-redisplay-block block))))))
+
+(defun -question-done-button (block)
+  "Answer the question of BLOCK with the selected options."
+  (-check-pending block)
+  (-resolve-elicitation block
+                        (or (alist-get 'selected (-block-data block))
+                            (user-error "No option selected"))))
+
+(defun -cancel-elicitations ()
+  "Answer all pending permission requests and questions as cancelled."
+  (dolist (block -pending-elicitations)
+    (-resolve-elicitation block nil)))
 
 (defun -update-info (session &rest props)
   "Update the information about SESSION.
@@ -1279,7 +1401,7 @@ slots of `egent--session'.  Only the given properties change."
   (unless (eq (-session-status session) 'dead)
     (setf (-session-status session) 'dead)
     (-with-session-buffer session
-      (-cancel-permissions)
+      (-cancel-elicitations)
       (-notice session (format "Agent terminated: %s" (string-trim reason))
                'egent-error))
     (-refresh-session-menus session)))
@@ -1327,7 +1449,7 @@ REASON is the stop reason, or nil if the turn failed with ERR."
     (unwind-protect
         (-with-session-buffer session
           (-finalize-last-block)
-          (-cancel-permissions)
+          (-cancel-elicitations)
           (remhash 'plan -blocks)
           (cond
            (err (-notice session (format "Prompt turn failed: %s"
@@ -1423,9 +1545,26 @@ the previous prompts."
     (unless (eq buffer-undo-list t)
       (setq buffer-undo-list nil))))
 
+(defun -typed-answer (block text)
+  "Return the answer that TEXT, typed at the prompt, gives to BLOCK.
+BLOCK is a pending permission request or question.  For a permission
+request, TEXT must be the name of an option, and the answer is its id.
+Return nil if TEXT is not a valid answer."
+  (let-alist (-block-data block)
+    (pcase (-block-type block)
+      ('question (if .multiple (split-string text "[ \t]*,[ \t]*" t) text))
+      ('permission
+       (cdr (assoc-string text
+                          (mapcar (lambda (o) (cons (plist-get o :name)
+                                                    (plist-get o :id)))
+                                  .options)
+                          t))))))
+
 (defun -send-input (_proc input)
   "Send INPUT, typed at the prompt, to the current session.
-This is the `comint-input-sender' of `egent-session-mode'."
+This is the `comint-input-sender' of `egent-session-mode'.  If a
+permission request or question is pending, INPUT answers the oldest one
+instead."
   (let ((inhibit-read-only t))
     (-abbreviate-prompt comint-last-input-start (1- comint-last-input-end))
     ;; Comint has inserted a newline after the input; make that a
@@ -1435,8 +1574,19 @@ This is the `comint-input-sender' of `egent-session-mode'."
       (insert (propertize "\n" 'field 'output))))
   (-insert-prompt)
   (goto-char (point-max))
-  (unless (string-blank-p input)
-    (-submit -session (string-trim-right input))))
+  (let* ((text (string-trim input))
+         (block (car -pending-elicitations))
+         (answer (and block (-typed-answer block text))))
+    (cond ((string-empty-p text))
+          ((not block) (-submit -session (string-trim-right input)))
+          (answer (-resolve-elicitation block answer))
+          (t (-notice -session
+                      (format "Answer one of: %s"
+                              (mapconcat (lambda (o)
+                                           (or (plist-get o :name) (plist-get o :label)))
+                                         (alist-get 'options (-block-data block))
+                                         ", "))
+                      'egent-error)))))
 
 (defun -old-input ()
   "Return the old input on the current line, for `comint-send-input'.
@@ -1497,7 +1647,9 @@ names.  This is a member of `completion-at-point-functions'."
       (concat
        (pcase (-session-status -session)
          ('starting ":Starting")
-         ('busy (if -permissions ":Permission" ":Working"))
+         ('busy (if-let* ((block (car -pending-elicitations)))
+                    (format ":%s" (capitalize (symbol-name (-block-type block))))
+                  ":Working"))
          ('dead ":Terminated"))
        (when (plusp queued) (format "[%s queued]" queued))))))
 
@@ -1566,7 +1718,9 @@ To be used as :filter property of a menu item."
 (define-derived-mode egent-session-mode comint-mode "Egent"
   "Major mode for conversing with a coding agent.
 Type a prompt after the prompt string and press \\<egent-session-mode-map>\\[comint-send-input] to send it.
-Prompts sent while the agent is working are queued.
+Prompts sent while the agent is working are queued.  While the agent
+waits for the answer to a permission request or question, input answers
+it instead.
 \\{egent-session-mode-map}"
   :interactive nil
   (setq-local comint-use-prompt-regexp nil
@@ -1581,7 +1735,7 @@ Prompts sent while the agent is working are queued.
   (setq list-buffers-directory default-directory
         -output-marker (point-min-marker)
         -blocks (make-hash-table :test #'equal)
-        -permissions nil)
+        -pending-elicitations nil)
   (set-marker-insertion-type -output-marker t)
   (add-to-invisibility-spec '(egent-hidden . t))
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
@@ -1607,7 +1761,7 @@ Prompts sent while the agent is working are queued.
 (defun -kill-buffer-hook ()
   "Terminate the session of the buffer being killed."
   (when -session
-    (-cancel-permissions)
+    (-cancel-elicitations)
     (setf (-session-status -session) 'dead)
     (-session-close -session)
     (run-at-time 0 nil #'-refresh-session-menus)))
@@ -1915,24 +2069,27 @@ TEMPLATE is a function called with SESSION, or a string for
                (if (length= queue 1) "" "s")))
     (if (not (-session-turn session))
         (message "No prompt turn to cancel")
-      (-with-session-buffer session (-cancel-permissions))
+      (-with-session-buffer session (-cancel-elicitations))
       (-session-cancel session))
     (-refresh-session-menus session)))
 
 (defun egent-answer ()
-  "Answer the oldest pending permission request of the current session."
+  "Answer the oldest pending permission request or question of the session."
   (interactive nil egent-session-mode)
-  (let* ((block (or (car -permissions)
-                    (user-error "No pending permission request")))
-         (data (-block-data block))
-         (options (alist-get 'options data))
-         (names (mapcar (lambda (o) (plist-get o :name)) options))
-         (name (completing-read (format "%s: " (alist-get 'title data))
-                                names nil t)))
-    (-resolve-permission
+  (let ((block (or (car -pending-elicitations)
+                   (user-error "No pending permission request or question"))))
+    (-resolve-elicitation
      block
-     (plist-get (seq-find (lambda (o) (equal (plist-get o :name) name)) options)
-                :id))))
+     (if (eq (-block-type block) 'question)
+         (-read-answer block)
+       (let* ((options (alist-get 'options (-block-data block)))
+              (name (completing-read
+                     (format "%s: " (alist-get 'title (-block-data block)))
+                     (mapcar (lambda (o) (plist-get o :name)) options)
+                     nil t)))
+         (plist-get (seq-find (lambda (o) (equal (plist-get o :name) name))
+                              options)
+                    :id))))))
 
 (defun egent-set-option (option value)
   "Set the config OPTION of the current session to VALUE.
@@ -1990,7 +2147,7 @@ Interactively, ask for both."
   (interactive nil egent-session-mode)
   (let ((session (-current-session)))
     (when (-session-live-p session)
-      (-with-session-buffer session (-cancel-permissions))
+      (-with-session-buffer session (-cancel-elicitations))
       (setf (-session-status session) 'dead)
       (-session-close session)
       (-notice session "Session terminated.")
@@ -2026,8 +2183,9 @@ SESSIONS is a list of plists, as returned by `egent--provider-sessions'.")
   (pcase (-session-status session)
     ('starting "starting")
     ('ready "idle")
-    ('busy (if (-with-session-buffer session -permissions)
-               "permission" "working"))
+    ('busy (if-let* ((block (car (-with-session-buffer session -pending-elicitations))))
+               (symbol-name (-block-type block))
+             "working"))
     ('dead "terminated")))
 
 (defun -format-time (time)
@@ -2060,7 +2218,7 @@ has no id yet."
           (vector
            (propertize state 'face
                        (pcase state
-                         ("permission" 'egent-permission)
+                         ((or "permission" "question") 'egent-permission)
                          ("working" 'egent-activity)
                          ("terminated" 'shadow)
                          (_ 'default)))

@@ -240,8 +240,8 @@ If ID is an existing item id, update that item."
 (ert-deftest egent-t3-question ()
   (-with-t3-session
     (-send "ask" t)
-    (-wait (lambda () egent--permissions))
-    (should (string-match-p "Color: Which?" (-visible-text)))
+    (-wait (lambda () egent--pending-elicitations))
+    (should (string-match-p "Question (Color): Which?" (-visible-text)))
     (goto-char (point-min))
     (search-forward "[Blue]")
     (push-button (1- (point)))

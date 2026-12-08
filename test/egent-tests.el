@@ -141,14 +141,14 @@ This handles the constructs of `egent--header-line-format', since
 (ert-deftest egent-permission-allow ()
   (-with-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     (should (equal (egent--mode-line-process) ":Permission"))
     (let ((text (-visible-text)))
       (should (string-match-p "Permission request: Edit file.txt" text))
       ;; The tool call of the request is expanded, showing the diff.
       (should (string-match-p "^-one$" text))
       (should (string-match-p "^\\+two$" text))
-      (should (string-match-p "○ Edit" text)))
+      (should (string-match-p "⏸ Edit" text)))
     (cl-letf (((symbol-function 'completing-read)
                (lambda (&rest _) "Allow")))
       (egent-answer))
@@ -162,7 +162,7 @@ This handles the constructs of `egent--header-line-format', since
 (ert-deftest egent-permission-button ()
   (-with-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     (goto-char (point-min))
     (search-forward "[Reject]")
     (push-button (1- (point)))
@@ -175,13 +175,90 @@ This handles the constructs of `egent--header-line-format', since
 (ert-deftest egent-permission-cancel ()
   (-with-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     (egent-cancel)
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
       (should (string-match-p "→ Cancelled" text))
       (should (string-match-p "Choice: cancelled" text))
       (should (string-match-p "^Cancelled\\.$" text)))))
+
+;; The fake agent does not ask questions, so ask them directly.
+(defconst -question-options
+  '((:label "Red" :description "A warm color") (:label "Blue")))
+
+(ert-deftest egent-question-button ()
+  (-with-session
+    (let ((futur (egent--ask-question -session "Which?" -question-options "Color")))
+      (should (string-match-p "Question (Color): Which\\?\n\\[Red\\]  A warm color\n\\[Blue\\]\n\\[Other…\\]  Type an answer"
+                              (-visible-text)))
+      (goto-char (point-min))
+      (search-forward "[Blue]")
+      (push-button (1- (point)))
+      (should (equal (futur-blocking-wait-to-get-result futur 5) "Blue"))
+      (should (string-match-p "→ Blue" (-visible-text)))
+      (should-not egent--pending-elicitations))))
+
+(ert-deftest egent-question-other ()
+  (-with-session
+    (let ((futur (egent--ask-question -session "Which?" -question-options)))
+      (should (string-match-p "Question: Which\\?" (-visible-text)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) "Green")))
+        (egent-answer))
+      (should (equal (futur-blocking-wait-to-get-result futur 5) "Green"))
+      (should (string-match-p "→ Green" (-visible-text))))))
+
+(ert-deftest egent-question-multiple ()
+  (-with-session
+    (let ((futur (egent--ask-question -session "Which?" -question-options nil t)))
+      (goto-char (point-min))
+      ;; Selecting toggles, in the order of the options.
+      (dolist (label '("Blue" "Red"))
+        (goto-char (point-min))
+        (search-forward label)
+        (push-button (1- (point))))
+      (should (string-match-p "\\[✓ Red\\]  A warm color\n\\[✓ Blue\\]\n" (-visible-text)))
+      (goto-char (point-min))
+      (search-forward "[Done]")
+      (push-button (1- (point)))
+      (should (equal (futur-blocking-wait-to-get-result futur 5) '("Red" "Blue")))
+      (should (string-match-p "→ Red, Blue" (-visible-text))))))
+
+(ert-deftest egent-question-cancel ()
+  (-with-session
+    (let ((futur (egent--ask-question -session "Which?" -question-options)))
+      (egent--cancel-elicitations)
+      (should (null (futur-blocking-wait-to-get-result futur 5)))
+      (should (string-match-p "→ Cancelled" (-visible-text))))))
+
+(ert-deftest egent-permission-typed-answer ()
+  (-with-session
+    (-send "tool" t)
+    (-wait (lambda () egent--pending-elicitations))
+    ;; Input that is not an option is refused.
+    (-send "more" t)
+    (should (string-match-p "^Answer one of: Allow, Reject$" (-visible-text)))
+    (should egent--pending-elicitations)
+    (should (null (egent--session-queue -session)))
+    ;; The name of an option answers, ignoring case.
+    (-send "allow")
+    (let ((text (-visible-text)))
+      (should (string-match-p "→ Allow" text))
+      (should (string-match-p "Choice: yes" text)))
+    (should (null (egent--session-queue -session)))))
+
+(ert-deftest egent-question-typed-answer ()
+  (-with-session
+    (let ((futur (egent--ask-question -session "Which?" -question-options)))
+      (-send "Green" t)
+      (should (equal (futur-blocking-wait-to-get-result futur 5) "Green"))
+      (should (string-match-p "→ Green" (-visible-text)))
+      ;; The answer is not a prompt.
+      (should (null (egent--session-queue -session))))
+    (let ((futur (egent--ask-question -session "Which?" -question-options nil t)))
+      (-send "Red, Green" t)
+      (should (equal (futur-blocking-wait-to-get-result futur 5) '("Red" "Green"))))))
 
 (ert-deftest egent-cancel ()
   (-with-session

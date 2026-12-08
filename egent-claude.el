@@ -577,45 +577,44 @@ Make explicit the boolean `multiSelect' flag of each question."
 (defun -ask-questions (session id request)
   "Ask the user the questions of the AskUserQuestion tool call REQUEST.
 ID is the id of the control request."
-  (let* ((input (alist-get 'input request))
-         (questions (append (alist-get 'questions input) nil))
-         (answers nil)
-         (futur (futur-done nil)))
-    (dolist (question questions)
-      (setq futur
-            (futur-bind
-             futur
-             (lambda (cancelled)
-               (if cancelled
-                   (futur-done t)
-                 (let-alist question
-                   (futur-bind
-                    (egent--request-permission
-                     session .question
-                     (mapcar (lambda (o)
-                               (list :id (alist-get 'label o)
-                                     :name (alist-get 'label o)
-                                     :kind "allow_once"))
-                             .options)
-                     (alist-get 'tool_use_id request))
-                    (lambda (choice)
-                      (if choice
-                          (progn (push (cons (intern .question) choice) answers)
-                                 (futur-done nil))
-                        (futur-done t))))))))))
-    (futur-bind futur
-                (lambda (cancelled)
-                  (if cancelled
-                      (progn
-                        (setf (-session-cancelling session) t)
-                        (-respond session id '((behavior . "deny")
-                                             (message . "The user declined to answer.")
-                                             (interrupt . t))))
-                    (-respond session id
-                              `((behavior . "allow")
-                                (updatedInput . ((questions . ,(-restore-booleans questions))
-                                                 (answers . ,(nreverse answers)))))))
-                  nil))))
+  (futur-let*
+      ((questions (append (alist-get 'questions (alist-get 'input request))
+                          nil))
+       (answers
+        <- (named-let ask ((questions questions) (answers nil))
+             (if (null questions)
+                 (futur-done (nreverse answers))
+               (let-alist (car questions)
+                 (futur-let* ((answer
+                               <- (egent--ask-question
+                                   session .question
+                                   (mapcar (lambda (o)
+                                             (let-alist o
+                                               (list :label .label
+                                                     :description .description)))
+                                           .options)
+                                   .header .multiSelect)))
+                   (if (null answer)
+                       :cancelled
+                     (ask (cdr questions)
+                          ;; Claude Code takes the options of a
+                          ;; multiple choice joined by commas.
+                          (cons (cons (intern .question)
+                                      (if (listp answer)
+                                          (string-join answer ", ")
+                                        answer))
+                                answers)))))))))
+    (if (eq answers :cancelled)
+        (progn
+          (setf (-session-cancelling session) t)
+          (-respond session id '((behavior . "deny")
+                                 (message . "The user declined to answer.")
+                                 (interrupt . t))))
+      (-respond session id
+                `((behavior . "allow")
+                  (updatedInput . ((questions . ,(-restore-booleans questions))
+                                   (answers . ,answers))))))
+    nil))
 
 (defun -handle-permission-request (session id request)
   "Handle the control request ID, REQUEST, asking permission for a tool call."

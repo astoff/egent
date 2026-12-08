@@ -93,7 +93,7 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-permission-allow ()
   (-with-claude-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     (let ((text (-visible-text)))
       (should (string-match-p "Permission request: Edit egent-fake/file.txt" text))
       (should (string-match-p "^-one$" text))
@@ -110,7 +110,7 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-permission-always ()
   (-with-claude-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     ;; Long button labels are truncated.
     (should (string-match-p "\\[Allow, and switch t…\\]" (-visible-text)))
     (-answer "Allow, and switch to mode acceptEdits")
@@ -120,7 +120,7 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-permission-deny ()
   (-with-claude-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     (-answer "Deny")
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
@@ -130,7 +130,7 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-permission-cancel ()
   (-with-claude-session
     (-send "tool" t)
-    (-wait (lambda () egent--permissions))
+    (-wait (lambda () egent--pending-elicitations))
     (egent-cancel)
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
@@ -166,8 +166,9 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-ask-question ()
   (-with-claude-session
     (-send "ask" t)
-    (-wait (lambda () egent--permissions))
-    (should (string-match-p "Permission request: Which\\?" (-visible-text)))
+    (-wait (lambda () egent--pending-elicitations))
+    (should (string-match-p "Question (Pick): Which\\?" (-visible-text)))
+    (should (equal (egent--mode-line-process) ":Question"))
     (-answer "Blue")
     (-wait #'-idle-p)
     (should (string-match-p "You chose Blue" (-visible-text)))
