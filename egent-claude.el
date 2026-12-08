@@ -213,7 +213,7 @@ properties of the request.  Return a futur of the response."
                                                   (pop fields))
                                             alist))
                                     (nreverse alist)))))))
-       (error (futur-deliver-failure futur err)))
+       (t (futur-deliver-failure futur err)))
      nil)))
 
 (defun -respond (session id response)
@@ -229,7 +229,7 @@ RESPONSE is an alist, or the string describing an error."
                               `((subtype . "success")
                                 (request_id . ,id)
                                 (response . ,response))))))
-    (error (egent--log-error "Could not respond to request %s: %S" id err))))
+    (t (egent--log-error "Could not respond to request %s: %S" id err))))
 
 ;;; Helpers
 
@@ -815,8 +815,8 @@ standard error."
                                     (list 'error (format "%s: %s" (string-trim event)
                                                          (string-trim (buffer-string)))))))
                                (kill-buffer buffer))))
-              (error (kill-buffer buffer)
-                     (futur-deliver-failure futur err))))))
+              (t (kill-buffer buffer)
+                 (futur-deliver-failure futur err))))))
        nil))))
 
 (defun -start-process (session)
@@ -1097,8 +1097,8 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
      (condition-case err
          (-send session `((type . "user")
                           (message . ((role . "user") (content . ,text)))))
-       (error (setf (-session-turn-futur session) nil)
-              (futur-deliver-failure futur err)))
+       (t (setf (-session-turn-futur session) nil)
+          (futur-deliver-failure futur err)))
      nil)))
 
 (cl-defmethod egent--session-cancel ((session -session))

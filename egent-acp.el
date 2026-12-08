@@ -95,7 +95,7 @@ LABEL identifies the session in the log.  Return a futur of the result."
                           (egent--log-debug "recv %s: %S" label error)
                           (futur-deliver-failure
                            futur (list 'error (-error-message error))))))
-       (error (futur-deliver-failure futur err)))
+       (t (futur-deliver-failure futur err)))
      nil)))
 
 (defun -respond (session id &optional result error)
@@ -107,7 +107,7 @@ LABEL identifies the session in the log.  Return a futur of the result."
                             `((:result . ,result))))))
         (egent--log-debug "send %s: %S" (egent--session-id session) response)
         (acp-send-response :client (-session-client session) :response response))
-    (error (egent--log-error "Could not respond to request %s: %S" id err))))
+    (t (egent--log-error "Could not respond to request %s: %S" id err))))
 
 ;;; Session state
 
@@ -308,16 +308,16 @@ Then show the tool call.  Return the tool call id."
                          `((content . ,(egent--read-text-file .params.path
                                                         .params.line
                                                         .params.limit))))
-         (error (-respond session .id nil
-                              (acp-make-error :code -32002
-                                              :message (error-message-string err))))))
+         (t (-respond session .id nil
+                      (acp-make-error :code -32002
+                                      :message (error-message-string err))))))
       ("fs/write_text_file"
        (condition-case err
            (progn (egent--write-text-file .params.path .params.content)
                   (-respond session .id nil))
-         (error (-respond session .id nil
-                              (acp-make-error :code -32603
-                                              :message (error-message-string err))))))
+         (t (-respond session .id nil
+                      (acp-make-error :code -32603
+                                      :message (error-message-string err))))))
       (_
        (-respond session .id nil
                      (acp-make-error :code -32601
@@ -332,7 +332,7 @@ Then show the tool call.  Return the tool call id."
   (let ((err (gensym "err")))
     `(condition-case-unless-debug ,err
          (progn ,@body)
-       (error
+       (t
         (egent--log-error "Error handling a message: %S" ,err)
         (egent--notice ,session (format "Error handling a message from the agent: %s"
                                   (error-message-string ,err))

@@ -366,7 +366,7 @@ a cons (AMOUNT . CURRENCY).")
 If FUNCTION signals an error, return a failed futur instead."
   (condition-case err
       (apply function args)
-    (error (futur-failed err))))
+    (t (futur-failed err))))
 
 (defun -report-failure (session futur what &optional on-error)
   "Show a notice in the buffer of SESSION if FUTUR fails.

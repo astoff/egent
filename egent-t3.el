@@ -211,7 +211,7 @@ from the main thread, which must own the network processes."
                              'utf-8)))))
                  (kill-buffer))
                nil t t))
-          (error (futur-deliver-failure futur err)))))
+          (t (futur-deliver-failure futur err)))))
      nil)))
 
 (defun -json-parse (string)
@@ -1151,7 +1151,7 @@ Return a futur."
         (futur-let* ((_ <- (-configure session)))
           (-update-options session)
           nil))
-    (error (futur-failed err))))
+    (t (futur-failed err))))
 
 (cl-defmethod egent--session-close ((session -session))
   ;; The thread lives on in the server; just stop watching it.
