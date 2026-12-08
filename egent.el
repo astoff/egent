@@ -225,10 +225,16 @@ if the grammars are missing."
   "Icon of a failed tool call in session buffers."
   :version "0.1")
 
+(define-icon egent-status-pending nil
+  '((symbol "○" :face warning)
+    (text "[pending]" :face warning))
+  "Icon of a pending tool call in session buffers."
+  :version "0.1")
+
 (define-icon egent-status-in-progress nil
-  '((symbol "⏳" :face warning)
+  '((symbol "◐" :face warning)
     (text "[running]" :face warning))
-  "Icon of a pending or running tool call in session buffers."
+  "Icon of a running tool call in session buffers."
   :version "0.1")
 
 (defcustom egent-logging-level 0
@@ -595,7 +601,8 @@ Return nil if STATUS is nil or unknown."
   (when-let* ((icon (pcase status
                       ("completed" 'egent-status-completed)
                       ("failed" 'egent-status-failed)
-                      ((or "pending" "in_progress") 'egent-status-in-progress))))
+                      ("pending" 'egent-status-pending)
+                      ("in_progress" 'egent-status-in-progress))))
     (concat (icon-string icon) " ")))
 
 ;; The category of the overlays of abbreviated prompts.
@@ -647,63 +654,66 @@ screen lines, as displayed in a window showing the buffer."
 (defun -insert-block (block)
   "Insert the text displaying BLOCK at point."
   (let ((start (point))
-        input-start)
-    (let-alist (-block-data block)
-      (pcase (-block-type block)
-        ('message
-         (insert .text))
-        ('thought
-         (-insert-toggle block)
-         (-insert-label "Thinking")
-         (-insert-body .text 'egent-thought))
-        ('user
-         (insert (-prompt-string))
-         (setq input-start (point))
-         (insert (string-trim-right .text))
-         (add-face-text-property input-start (point) 'comint-highlight-input)
-         (-abbreviate-prompt input-start (point)))
-        ('tool
+        (data (-block-data block))
+        (input-start nil))
+    (pcase (-block-type block)
+      ('message
+       (insert (alist-get 'text data)))
+      ('thought
+       (-insert-toggle block)
+       (-insert-label "Thinking")
+       (-insert-body (alist-get 'text data) 'egent-thought))
+      ('user
+       (insert (-prompt-string))
+       (setq input-start (point))
+       (insert (string-trim-right (alist-get 'text data)))
+       (add-face-text-property input-start (point) 'comint-highlight-input)
+       (-abbreviate-prompt input-start (point)))
+      ('tool
+       (let-alist data
          (-insert-toggle block)
          (when-let* ((status (-status-string .status)))
            (insert status))
          (-insert-label (if (or (null .title) (string-empty-p .title))
                             (or .kind "Tool call")
                           .title))
-         (-insert-tool-content .content))
-        ('plan
-         (-insert-toggle block)
-         (-insert-label "Plan")
-         (-insert-body (mapconcat
-                        (lambda (entry)
-                          (concat (pcase (plist-get entry :status)
-                                    ("completed" "[x] ")
-                                    ("in_progress" "[-] ")
-                                    (_ "[ ] "))
-                                  (plist-get entry :content)))
-                        .entries
-                        "\n")
-                       'egent-activity))
-        ('permission
-         (let ((title-start (point)))
-           (insert "Permission requested: " .title)
-           (add-face-text-property title-start (point) 'egent-permission)
-           (insert "\n"))
+         (-insert-tool-content .content)))
+      ('plan
+       (-insert-toggle block)
+       (-insert-label "Plan")
+       (-insert-body (mapconcat
+                      (lambda (entry)
+                        (concat (-status-string (plist-get entry :status))
+                                (plist-get entry :content)))
+                      (alist-get 'entries data)
+                      "\n")
+                     'egent-activity))
+      ('permission
+       (let-alist data
+         (insert "Permission request: ")
+         (add-face-text-property start (1- (point)) 'egent-permission)
+         (insert .title ?\n)
          (if .choice
              (let ((choice-start (point)))
                (insert "→ " .choice)
                (add-face-text-property choice-start (point) 'egent-activity))
-           (insert (mapconcat (lambda (option)
-                                (buttonize (concat "[" (plist-get option :name) "]")
-                                           #'-permission-button
-                                           (cons block (plist-get option :id))
-                                           (format "Answer “%s”" (plist-get option :name))))
-                              .options
-                              " "))
-           (let ((hint-start (point)))
+           (let (start)
+             (dolist (option .options)
+               (when start (insert ?\s))
+               (setq start (point))
+               (insert ?\[
+                       (truncate-string-to-width (plist-get option :name)
+                                                 20 nil nil t)
+                       ?\])
+               (buttonize-region start (point) #'-permission-button
+                                 (cons block (plist-get option :id))
+                                 (format "Answer “%s”" (plist-get option :name)))))
+           (let ((start (point)))
              (insert (substitute-command-keys
                       "  (or \\<egent-session-mode-map>\\[egent-answer])"))
-             (add-face-text-property hint-start (point) 'egent-activity))))
-        ('notice
+             (add-face-text-property start (point) 'egent-activity)))))
+      ('notice
+       (let-alist data
          (insert .text)
          (add-face-text-property start (point) (or .face 'egent-notice)))))
     (when (memq (-block-type block) '(thought tool plan permission))

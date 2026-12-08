@@ -144,11 +144,11 @@ This handles the constructs of `egent--header-line-format', since
     (-wait (lambda () egent--permissions))
     (should (equal (egent--mode-line-process) ":Permission"))
     (let ((text (-visible-text)))
-      (should (string-match-p "Permission requested: Edit file.txt" text))
+      (should (string-match-p "Permission request: Edit file.txt" text))
       ;; The tool call of the request is expanded, showing the diff.
       (should (string-match-p "^-one$" text))
       (should (string-match-p "^\\+two$" text))
-      (should (string-match-p "\\[ \\] Edit" text)))
+      (should (string-match-p "○ Edit" text)))
     (cl-letf (((symbol-function 'completing-read)
                (lambda (&rest _) "Allow")))
       (egent-answer))
@@ -156,7 +156,7 @@ This handles the constructs of `egent--header-line-format', since
     (let ((text (-visible-text)))
       (should (string-match-p "→ Allow" text))
       (should (string-match-p "✓ Edit file.txt" text))
-      (should (string-match-p "\\[x\\] Edit" text))
+      (should (string-match-p "✓ Edit" text))
       (should (string-match-p "Choice: yes" text)))))
 
 (ert-deftest egent-permission-button ()

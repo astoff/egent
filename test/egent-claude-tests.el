@@ -95,7 +95,7 @@ command to put in front of that, as for `:wrapper'."
     (-send "tool" t)
     (-wait (lambda () egent--permissions))
     (let ((text (-visible-text)))
-      (should (string-match-p "Permission requested: Edit egent-fake/file.txt" text))
+      (should (string-match-p "Permission request: Edit egent-fake/file.txt" text))
       (should (string-match-p "^-one$" text))
       (should (string-match-p "^\\+two$" text)))
     (-answer "Allow")
@@ -111,7 +111,8 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (-send "tool" t)
     (-wait (lambda () egent--permissions))
-    (should (string-match-p "Allow, and switch to mode acceptEdits" (-visible-text)))
+    ;; Long button labels are truncated.
+    (should (string-match-p "\\[Allow, and switch t…\\]" (-visible-text)))
     (-answer "Allow, and switch to mode acceptEdits")
     (-wait #'-idle-p)
     (should (string-match-p "updatedPermissions.*acceptEdits" (-stderr)))))
@@ -166,7 +167,7 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (-send "ask" t)
     (-wait (lambda () egent--permissions))
-    (should (string-match-p "Permission requested: Which\\?" (-visible-text)))
+    (should (string-match-p "Permission request: Which\\?" (-visible-text)))
     (-answer "Blue")
     (-wait #'-idle-p)
     (should (string-match-p "You chose Blue" (-visible-text)))
