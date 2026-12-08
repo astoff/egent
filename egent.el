@@ -646,7 +646,8 @@ screen lines, as displayed in a window showing the buffer."
 
 (defun -insert-block (block)
   "Insert the text displaying BLOCK at point."
-  (let ((start (point)))
+  (let ((start (point))
+        input-start)
     (let-alist (-block-data block)
       (pcase (-block-type block)
         ('message
@@ -657,10 +658,10 @@ screen lines, as displayed in a window showing the buffer."
          (-insert-body .text 'egent-thought))
         ('user
          (insert (-prompt-string))
-         (let ((text-start (point)))
-           (insert (propertize (string-trim-right .text)
-                               'face 'comint-highlight-input))
-           (-abbreviate-prompt text-start (point))))
+         (setq input-start (point))
+         (insert (string-trim-right .text))
+         (add-face-text-property input-start (point) 'comint-highlight-input)
+         (-abbreviate-prompt input-start (point)))
         ('tool
          (-insert-toggle block)
          (when-let* ((status (-status-string .status)))
@@ -683,29 +684,36 @@ screen lines, as displayed in a window showing the buffer."
                         "\n")
                        'egent-activity))
         ('permission
-         (insert (propertize (concat "Permission requested: " .title)
-                             'face 'egent-permission)
-                 "\n")
+         (let ((title-start (point)))
+           (insert "Permission requested: " .title)
+           (add-face-text-property title-start (point) 'egent-permission)
+           (insert "\n"))
          (if .choice
-             (insert (propertize (concat "→ " .choice) 'face 'egent-activity))
+             (let ((choice-start (point)))
+               (insert "→ " .choice)
+               (add-face-text-property choice-start (point) 'egent-activity))
            (insert (mapconcat (lambda (option)
                                 (buttonize (concat "[" (plist-get option :name) "]")
                                            #'-permission-button
                                            (cons block (plist-get option :id))
                                            (format "Answer “%s”" (plist-get option :name))))
                               .options
-                              " ")
-                   (propertize (substitute-command-keys
-                                "  (or \\<egent-session-mode-map>\\[egent-answer])")
-                               'face 'egent-activity))))
+                              " "))
+           (let ((hint-start (point)))
+             (insert (substitute-command-keys
+                      "  (or \\<egent-session-mode-map>\\[egent-answer])"))
+             (add-face-text-property hint-start (point) 'egent-activity))))
         ('notice
-         (insert (propertize .text 'face (or .face 'egent-notice))))))
+         (insert .text)
+         (add-face-text-property start (point) (or .face 'egent-notice)))))
     (when (memq (-block-type block) '(thought tool plan permission))
       ;; Continuation lines, wrapped or not, are indented.
       (add-text-properties (1+ start) (point)
                            `(wrap-prefix ,-block-prefix
                              line-prefix ,-block-prefix)))
-    (add-text-properties start (point) `(field output egent-block ,block))))
+    (add-text-properties start (point) `(field output egent-block ,block))
+    (when input-start
+      (remove-list-of-text-properties input-start (point) '(field)))))
 
 (defun -block-before (position)
   "Return the block that ends right before the separator before POSITION.
