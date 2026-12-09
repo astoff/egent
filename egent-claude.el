@@ -135,6 +135,8 @@ Hash table from (PARENT . INDEX) to the content block of the message
 being streamed, a plist with keys :type and, for tool uses, :id.")
   (streamed (make-hash-table :test #'equal) :documentation "\
 Hash table of the ids of messages whose text was streamed.")
+  (mode nil :documentation "Id of the current permission mode.")
+  (model nil :documentation "Value of the current model.")
   (usage-tokens nil :documentation "Tokens in the context after the last request.")
   (context-window nil :documentation "Size of the context window of the model.")
   (models nil :documentation "The models Claude Code reported, as in its initialize response.")
@@ -450,11 +452,13 @@ These carry the results of tool calls."
 
 (defun -show-usage (session &optional cost)
   "Update the usage information of SESSION, with COST in dollars if non-nil."
-  (egent--update-info
-   session :usage
-   (list :used (-session-usage-tokens session)
-         :size (-session-context-window session)
-         :cost (when cost (cons cost "USD")))))
+  (setf (-session-token-usage session)
+        (when-let* ((tokens (-session-usage-tokens session))
+                    (window (-session-context-window session)))
+          (cons tokens window))
+        (-session-token-cost session)
+        (when cost (cons cost "USD")))
+  (egent--refresh-session-menus session))
 
 (defun -handle-stream-event (session frame)
   "Handle FRAME, a streaming event of a message in SESSION."
@@ -494,9 +498,10 @@ These carry the results of tool calls."
     (pcase .subtype
       ("status"
        (when .permissionMode
-         (egent--update-info session :mode .permissionMode)))
+         (setf (-session-mode session) .permissionMode)
+         (egent--refresh-session-menus session)))
       ("session_title_changed"
-       (when .title (egent--update-info session :title .title)))
+       (when .title (egent--update-title session .title)))
       ("compact_boundary"
        (egent--notice session "Conversation compacted."))
       ("api_retry"
@@ -626,29 +631,29 @@ ID is the id of the control request."
       (-show-tool-use session .tool_use_id .tool_name .input))
     (if (equal .tool_name "AskUserQuestion")
         (-ask-questions session id request)
-      (let* ((title (or (plist-get (gethash .tool_use_id (-session-tools session))
-                                       :title)
-                        .tool_name))
-             (suggestions .permission_suggestions)
-             ;; The options as (ID . NAME).
-             (options (append
-                       (list '("allow" . "Allow"))
-                       (when (and suggestions (> (length suggestions) 0)
-                                  (not .suppress_always_allow_rule))
-                         (list (cons "allow_always" (-suggestion-name suggestions))))
-                       (list '("deny" . "Deny"))))
-             (futur (egent--request-permission
-                     session
-                     `((description . ,title)
-                       (options . ,(mapcar (lambda (o) `((name . ,(cdr o)))) options)))
-                     .tool_use_id)))
-        (puthash id futur (-session-permissions session))
-        (futur-bind futur
-                    (lambda (name)
-                      (remhash id (-session-permissions session))
-                      (-permission-allow session id suggestions
-                                         (car (rassoc name options)))
-                      nil))))))
+      (futur-let*
+          ((title (or (plist-get (gethash .tool_use_id (-session-tools session))
+                                 :title)
+                      .tool_name))
+           (suggestions .permission_suggestions)
+           ;; The options as (ID . NAME).
+           (options (append
+                     (list '("allow" . "Allow"))
+                     (when (and suggestions (> (length suggestions) 0)
+                                (not .suppress_always_allow_rule))
+                       (list (cons "allow_always" (-suggestion-name suggestions))))
+                     (list '("deny" . "Deny"))))
+           (futur (egent--request-permission
+                   session
+                   `((description . ,title)
+                     (options . ,(mapcar (lambda (o) `((name . ,(cdr o)))) options)))
+                   .tool_use_id))
+           (_ (puthash id futur (-session-permissions session)))
+           (name <- futur))
+        (remhash id (-session-permissions session))
+        (-permission-allow session id suggestions
+                           (car (rassoc name options)))
+        nil))))
 
 ;;; Incoming frames
 
@@ -679,7 +684,7 @@ ID is the id of the control request."
     (when (and (stringp .session_id)
                (not (equal .session_id (egent--session-id session))))
       (setf (egent--session-id session) .session_id)
-      (egent--update-info session))
+      (egent--refresh-session-menus session))
     (pcase .type
       ("stream_event" (-handle-stream-event session frame))
       ("assistant" (-handle-assistant session frame))
@@ -901,16 +906,12 @@ is told about requests that were still pending."
               (let-alist m (or (equal .value value) (equal .resolvedModel value))))
             (-session-models session)))
 
-(defun -current-model (session)
-  "Return the value of the model option of SESSION."
-  (plist-get (egent--option session "model") :value))
-
 (defun -available-modes (session)
   "Return the permission modes SESSION can switch to, as (ID NAME DESCRIPTION).
 Auto mode needs a model that supports it, as the `supportsAutoMode'
 property of the model says.  If the current model is not known, assume
 it does.  The mode in the provider configuration is always included."
-  (let ((model (-model-info session (or (-current-model session)
+  (let ((model (-model-info session (or (-session-model session)
                                         (plist-get (cdr (egent--session-provider session))
                                                    :model)
                                         "default")))
@@ -928,42 +929,25 @@ it does.  The mode in the provider configuration is always included."
 (defun -refresh-modes (session)
   "Update the modes SESSION offers, after the model changed.
 If the current mode is no longer available, switch to the fallback."
+  (egent--refresh-session-menus session)
   (let ((modes (-available-modes session)))
-    (egent--update-info session :modes modes)
-    (when (and (egent--session-mode session)
-               (not (assoc (egent--session-mode session) modes)))
-      (egent--report-failure
-       ;; The mode to switch to when the model changes to one without auto
-       ;; mode, the closest one that still approves edits on its own.
-       session (-set-mode session "acceptEdits")
-       "Switching to another mode"))))
+    (when (and (-session-mode session)
+               (not (assoc (-session-mode session) modes)))
+      ;; The mode to switch to when the model changes to one without auto
+      ;; mode, the closest one that still approves edits on its own.
+      (futur-bind (-set-mode session "acceptEdits")
+                  #'ignore
+                  (lambda (err)
+                    (egent--report-failure session "Switching to another mode" err))))))
 
-(defun -model-option (session models)
-  "Return the model config option for SESSION, given the list of MODELS."
+(defun -initial-model (session models)
+  "Return the value of the initial model of SESSION, given the list of MODELS."
   (let* ((config (cdr (egent--session-provider session)))
-         (choices (mapcar (lambda (m)
-                            (let-alist m
-                              (cons .value (or .displayName .value))))
-                          models))
-         (current (or (plist-get config :model) "default"))
-         (current (or (alist-get 'value (seq-find (lambda (m)
-                                                    (equal (alist-get 'resolvedModel m) current))
-                                                  models))
-                      current)))
-    (list :id "model" :name "Model" :category "model" :type "select"
-          :value current
-          :choices (if (assoc current choices)
-                       choices
-                     (append choices (list (cons current current)))))))
-
-(defun -commands (commands)
-  "Convert COMMANDS, the slash commands of Claude Code, to Egent's format."
-  (mapcar (lambda (c)
-            (let-alist c
-              `(,.name (annotation . ,(and (not (length= .argumentHint 0))
-                                           .argumentHint))
-                       (description . ,.description))))
-          commands))
+         (current (or (plist-get config :model) "default")))
+    (or (alist-get 'value (seq-find (lambda (m)
+                                      (equal (alist-get 'resolvedModel m) current))
+                                    models))
+        current)))
 
 (defun -configure (session)
   "Apply the initial :mode and :options of SESSION's provider configuration.
@@ -972,7 +956,7 @@ Return a futur that completes when done."
          (mode (plist-get config :mode)))
     (egent--session-set-options
      session
-     (append (when (and mode (not (equal mode (egent--session-mode session))))
+     (append (when (and mode (not (equal mode (-session-mode session))))
                (list (cons "mode" mode)))
              (plist-get config :options)))))
 
@@ -981,14 +965,18 @@ Return a futur that completes when done."
     (-start-process session)
     (futur-let* ((init <- (-control session "initialize"))
                  (_ (setf (-session-models session) (append (alist-get 'models init) nil)))
-                 (_ (egent--update-info
-                     session
-                     :options (list (-model-option session (-session-models session)))
-                     :commands (-commands (alist-get 'commands init))))
-                 (_ (egent--update-info
-                     session
-                     :modes (-available-modes session)
-                     :mode (or (alist-get 'current_permission_mode init) "default")))
+                 (_ (setf (-session-model session)
+                          (-initial-model session (-session-models session))))
+                 (_ (setf (-session-commands session)
+                          (mapcar (lambda (c)
+                                    (let-alist c
+                                      `(,.name (annotation . ,(and (not (length= .argumentHint 0))
+                                                                   .argumentHint))
+                                               (description . ,.description))))
+                                  (alist-get 'commands init))))
+                 (_ (setf (-session-mode session)
+                          (or (alist-get 'current_permission_mode init) "default")))
+                 (_ (egent--refresh-session-menus session))
                  (_ <- (-set-thinking-display session))
                  (_ <- (if resuming (-replay session) (futur-done nil)))
                  (_ <- (-configure session)))
@@ -1107,30 +1095,31 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
 (cl-defmethod egent--session-cancel ((session -session))
   (when (-session-turn-futur session)
     (setf (-session-cancelling session) t)
-    (egent--report-failure session (-control session "interrupt") "Interrupting")))
+    (futur-bind (-control session "interrupt")
+                #'ignore
+                (lambda (err)
+                  (egent--report-failure session "Interrupting" err)))))
 
 (defun -set-mode (session mode-id)
   "Switch SESSION to the permission mode MODE-ID.  Return a futur."
   (futur-let* ((_ <- (-control session "set_permission_mode" :mode mode-id)))
-    (egent--update-info session :mode mode-id)))
+    (setf (-session-mode session) mode-id)
+    (egent--refresh-session-menus session)))
 
 (defun -set-option (session option-id value)
   "Set the option OPTION-ID of SESSION to VALUE.  Return a futur."
   (pcase option-id
     ("model"
      (futur-let* ((_ <- (-control session "set_model" :model value)))
-       (when-let* ((option (egent--option session "model")))
-         (egent--update-info
-          session :options
-          (list (plist-put (copy-sequence option) :value value))))
+       (setf (-session-model session) value)
        (-refresh-modes session)))
     (_ (futur-failed (list 'error (format "Unknown option: %s" option-id))))))
 
 (cl-defmethod egent--session-get-options ((session -session))
-  (let ((model (egent--option session "model")))
+  (let ((model (-session-model session)))
     `(("model" (name . "Model")
        (description . "The model to use")
-       (value . ,(plist-get model :value))
+       (value . ,model)
        (options
         . ,(append
             (mapcar (lambda (m)
@@ -1139,33 +1128,29 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
                                   (description . ,.description))))
                     (-session-models session))
             ;; The current model might not be among the reported ones.
-            (unless (seq-find (lambda (m) (equal (alist-get 'value m)
-                                                 (plist-get model :value)))
+            (unless (seq-find (lambda (m) (equal (alist-get 'value m) model))
                               (-session-models session))
-              `((,(plist-get model :value)
-                 (name . ,(plist-get model :value))))))))
+              `((,model (name . ,model)))))))
       ("mode" (name . "Permission mode")
        (description . "When Claude Code asks for permission")
-       (value . ,(egent--session-mode session))
+       (value . ,(-session-mode session))
        (options
         . ,(mapcar (pcase-lambda (`(,id ,name ,description))
                      `(,id (name . ,name) (description . ,description)))
-                   (egent--session-modes session)))))))
+                   (-available-modes session)))))))
 
 (cl-defmethod egent--session-set-options ((session -session) options)
-  (let ((futur (futur-done nil)))
-    (pcase-dolist (`(,id . ,value) options)
-      (setq futur
-            (futur-bind futur
-                        (lambda (_)
-                          (pcase id
+  (named-let set ((options options))
+    (pcase options
+      (`((,id . ,value) . ,rest)
+       (futur-let* ((_ <- (pcase id
                             ("mode" (-set-mode session value))
-                            (_ (-set-option session id value)))))))
-    futur))
+                            (_ (-set-option session id value)))))
+         (set rest))))))
 
 (cl-defmethod egent--session-rename ((session -session) title)
   (futur-let* ((_ <- (-control session "rename_session" :title title)))
-    (egent--update-info session :title title)))
+    (egent--update-title session title)))
 
 (cl-defmethod egent--session-close ((session -session))
   (when-let* ((proc (-session-process session)))

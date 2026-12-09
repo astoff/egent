@@ -118,7 +118,8 @@ LABEL identifies the session in the log.  Return a futur of the result."
 The deprecated `modes' are ignored, since agents repeat them among the
 `configOptions'."
   (when-let* ((options (alist-get 'configOptions result)))
-    (setf (-session-config-options session) (append options nil))))
+    (setf (-session-config-options session) (append options nil))
+    (egent--refresh-session-menus session)))
 
 (defun -content-text (content)
   "Return the text of an ACP content block CONTENT."
@@ -214,21 +215,24 @@ Then show the tool call.  Return the tool call id."
                                        :priority .priority)))
                              .entries)))
       ("available_commands_update"
-       (egent--update-info session
-                     :commands (mapcar (lambda (c)
-                                         (let-alist c
-                                           `(,.name (annotation . ,.input.hint)
-                                                    (description . ,.description))))
-                                       .availableCommands)))
+       (setf (-session-commands session)
+             (mapcar (lambda (c)
+                       (let-alist c
+                         `(,.name (annotation . ,.input.hint)
+                                  (description . ,.description))))
+                     .availableCommands))
+       (egent--refresh-session-menus session))
       ("config_option_update"
-       (setf (-session-config-options session) (append .configOptions nil)))
+       (setf (-session-config-options session) (append .configOptions nil))
+       (egent--refresh-session-menus session))
       ("usage_update"
-       (egent--update-info session
-                     :usage (list :used .used :size .size
-                                  :cost (when .cost
-                                          (cons .cost.amount .cost.currency)))))
+       (setf (-session-token-usage session)
+             (when (and .used .size) (cons .used .size))
+             (-session-token-cost session)
+             (when .cost (cons .cost.amount .cost.currency)))
+       (egent--refresh-session-menus session))
       ("session_info_update"
-       (when .title (egent--update-info session :title .title)))
+       (when .title (egent--update-title session .title)))
       (_ (egent--log-warning "Unhandled session update: %S" update)))))
 
 (defun -handle-notification (session notification)
@@ -252,29 +256,29 @@ Then show the tool call.  Return the tool call id."
   (let-alist request
     (pcase .method
       ("session/request_permission"
-       (let* ((id .id)
-              (tool-call-id (-update-tool-call session .params.toolCall))
-              (title (or (alist-get 'title
-                                    (gethash tool-call-id
-                                             (-session-tool-calls session)))
-                         "Tool call")))
-         (futur-bind (egent--request-permission
+       (futur-let*
+           ((id .id)
+            (tool-call-id (-update-tool-call session .params.toolCall))
+            (title (or (alist-get 'title
+                                  (gethash tool-call-id
+                                           (-session-tool-calls session)))
+                       "Tool call"))
+            (name <- (egent--request-permission
                       session
                       `((description . ,title)
                         (options . ,(mapcar (lambda (o) `((name . ,(alist-get 'name o))))
                                             .params.options)))
-                      tool-call-id)
-                     (lambda (name)
-                       (let ((option (and name
-                                          (seq-find (lambda (o)
-                                                      (equal (alist-get 'name o) name))
-                                                    .params.options))))
-                         (-respond session id
-                                   `((outcome . ,(if option
-                                                     `((outcome . "selected")
-                                                       (optionId . ,(alist-get 'optionId option)))
-                                                   '((outcome . "cancelled")))))))
-                       nil))))
+                      tool-call-id)))
+         (let ((option (and name
+                            (seq-find (lambda (o)
+                                        (equal (alist-get 'name o) name))
+                                      .params.options))))
+           (-respond session id
+                     `((outcome . ,(if option
+                                       `((outcome . "selected")
+                                         (optionId . ,(alist-get 'optionId option)))
+                                     '((outcome . "cancelled")))))))
+         nil))
       ("fs/read_text_file"
        (condition-case err
            (-respond session .id
@@ -381,7 +385,7 @@ doesn't support setting titles."
 
 (cl-defmethod egent--session-start ((session -session))
   (let ((default-directory (egent--session-directory session))
-        (title (egent--session-title session)))
+        (title (-session-title session)))
     (setf (-session-client session) (-make-client session))
     (let ((initialized (-request
                         session
@@ -436,42 +440,40 @@ futur of the response."
   (let* ((command (-provider-command (assq provider egent-providers)))
          (client (acp-make-client :command (car command)
                                   :command-params (cdr command))))
-    (futur-bind
-     (futur-let* ((init <- (-client-request
-                            client
-                            (acp-make-initialize-request
-                             :protocol-version -protocol-version
-                             :client-info '((name . "egent")
-                                            (title . "Egent")
-                                            (version . "0")))
-                            provider)))
-       ;; The capability is an empty object, which parses as nil.
-       (if (not (assq 'list (alist-get 'sessionCapabilities
-                                       (alist-get 'agentCapabilities init))))
-           nil
-         (named-let page ((cursor nil) (sessions nil))
-           (futur-let* ((result <- (-client-request
-                                    client
-                                    (acp-make-session-list-request
-                                     :cwd directory :cursor cursor)
-                                    provider))
-                        (sessions
-                         (append sessions
-                                 (mapcar (lambda (s)
-                                           (let-alist s
-                                             (list :id .sessionId :title .title
-                                                   :directory .cwd
-                                                   :updated .updatedAt)))
-                                         (alist-get 'sessions result)))))
-             (if-let* ((next (alist-get 'nextCursor result)))
-                 (page next sessions)
-               sessions)))))
-     (lambda (sessions)
-       (acp-shutdown :client client)
-       sessions)
-     (lambda (err)
-       (acp-shutdown :client client)
-       (futur-failed err)))))
+    (futur-let*
+        ((init <- (-client-request
+                   client
+                   (acp-make-initialize-request
+                    :protocol-version -protocol-version
+                    :client-info '((name . "egent")
+                                   (title . "Egent")
+                                   (version . "0")))
+                   provider))
+         ;; The capability is an empty object, which parses as nil.
+         (sessions <- (when (assq 'list (alist-get 'sessionCapabilities
+                                                   (alist-get 'agentCapabilities init)))
+                        (named-let page ((cursor nil) (sessions nil))
+                          (futur-let* ((result <- (-client-request
+                                                   client
+                                                   (acp-make-session-list-request
+                                                    :cwd directory :cursor cursor)
+                                                   provider))
+                                       (sessions
+                                        (append sessions
+                                                (mapcar (lambda (s)
+                                                          (let-alist s
+                                                            (list :id .sessionId :title .title
+                                                                  :directory .cwd
+                                                                  :updated .updatedAt)))
+                                                        (alist-get 'sessions result)))))
+                            (if-let* ((next (alist-get 'nextCursor result)))
+                                (page next sessions)
+                              sessions))))))
+      :on-error (lambda (err)
+                  (acp-shutdown :client client)
+                  (futur-failed err))
+      (acp-shutdown :client client)
+      sessions)))
 
 (cl-defmethod egent--session-send-message ((session -session) text)
   (futur-let* ((result <- (-request
@@ -490,7 +492,7 @@ futur of the response."
 
 (cl-defmethod egent--session-rename ((session -session) title)
   (futur-let* ((_ <- (-set-title session title)))
-    (egent--update-info session :title title)))
+    (egent--update-title session title)))
 
 (defun -option-id (option)
   "Return the id Egent uses for the config OPTION.
@@ -542,24 +544,21 @@ OPTIONS is a list of values, or of groups of values."
           options))
 
 (cl-defmethod egent--session-set-options ((session -session) options)
-  (let ((futur (futur-done nil)))
-    (pcase-dolist (`(,id . ,value) options)
-      (setq futur
-            (futur-bind
-             futur
-             (lambda (_)
-               (let ((option (or (-find-option session id)
-                                 (error "Unknown option: %s" id))))
-                 (futur-let* ((result <- (-request
-                                          session
-                                          (acp-make-session-set-config-option-request
-                                           :session-id (egent--session-id session)
-                                           :config-id (alist-get 'id option)
-                                           :value (-setting-value option value)))))
-                   (when-let* ((options (alist-get 'configOptions result)))
-                     (setf (-session-config-options session)
-                           (append options nil)))))))))
-    futur))
+  (named-let set ((options options))
+    (pcase options
+      (`((,id . ,value) . ,rest)
+       (let ((option (or (-find-option session id)
+                         (error "Unknown option: %s" id))))
+         (futur-let* ((result <- (-request
+                                  session
+                                  (acp-make-session-set-config-option-request
+                                   :session-id (egent--session-id session)
+                                   :config-id (alist-get 'id option)
+                                   :value (-setting-value option value)))))
+           (when-let* ((options (alist-get 'configOptions result)))
+             (setf (-session-config-options session) (append options nil))
+             (egent--refresh-session-menus session))
+           (set rest)))))))
 
 (cl-defmethod egent--session-close ((session -session))
   (when-let* ((client (-session-client session)))

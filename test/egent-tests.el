@@ -44,6 +44,10 @@
        (not (egent--session-queue -session))
        (memq (egent--session-status -session) '(ready dead))))
 
+(defun -set-title (session title)
+  "Make the fake agent report TITLE as the title of SESSION."
+  (egent--update-title session title))
+
 (defmacro -with-session (&rest body)
   "Run BODY in the buffer of a new session with the fake agent."
   (declare (indent 0) (debug t))
@@ -399,7 +403,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                               (directory-file-name temporary-file-directory)))))
       (should (string-suffix-p "\n(untitled)> " (buffer-string)))
       (-send "hello")
-      (egent--update-info -session :title "Some title")
+      (-set-title -session "Some title")
       (should (string-suffix-p ": Some title*" (buffer-name)))
       ;; The current prompt changes, with its face; old ones don't.
       (should (string-suffix-p "\nSome title> " (buffer-string)))
@@ -420,7 +424,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (let* ((egent-buffer-name "*%p*")
              (name "*fake*<3>"))
         (rename-buffer name)
-        (egent--update-info -session :title "Other title")
+        (-set-title -session "Other title")
         (should (equal (buffer-name) name))))))
 
 (ert-deftest egent-default-provider ()
@@ -664,7 +668,9 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
     (with-temp-buffer
       (egent-session-menu-mode)
       (setq egent--saved-sessions '((fake (:id "a")) (gone (:id "x"))))
-      (cl-letf (((symbol-function 'egent--provider-available-p) #'ignore))
+      ;; Listing never finishes, so nothing changes behind our back.
+      (cl-letf (((symbol-function 'egent--provider-sessions)
+                 (lambda (&rest _) (futur-new #'ignore))))
         (egent--list-saved-sessions))
       ;; Providers that are no longer configured are dropped.
       (should (equal egent--saved-sessions '((fake (:id "a")))))
@@ -857,7 +863,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                                    buffer '(display-buffer-pop-up-window))))
                       (set-window-point window (point-max))
                       (with-current-buffer buffer
-                        (egent--update-info -session :title "Other title"))
+                        (-set-title -session "Other title"))
                       (should (= (window-point window) (point-max)))))
                 (let ((kill-buffer-query-functions nil))
                   (kill-buffer buffer))))))

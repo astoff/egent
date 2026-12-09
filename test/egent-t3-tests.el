@@ -189,7 +189,7 @@ If ID is an existing item id, update that item."
       (should (string-match-p "model: Opus" header)))
     (should (equal (egent-t3--session-project-id -session) "project-1"))
     ;; Disabled providers are not offered.
-    (should-not (egent--option -session "provider"))))
+    (should-not (assoc "provider" (egent--session-get-options -session)))))
 
 (ert-deftest egent-t3-prompt ()
   (-with-t3-session
@@ -208,7 +208,7 @@ If ID is an existing item id, update that item."
       (should (string-match-p "^Hello \\*world\\*$" text))
       (should (string-match-p "Fake thread" (-header-line))))
     ;; The mode can't change any more.
-    (should-not (egent--session-modes -session))
+    (should-not (assoc "mode" (egent--session-get-options -session)))
     ;; A second prompt goes to the same thread.
     (-send "again")
     (should (equal (plist-get (alist-get "t3_thread_send" -t3-calls nil nil #'equal)

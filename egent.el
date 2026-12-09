@@ -270,27 +270,25 @@ See `egent-logging-level'."
               ?\n))))
 
 (defmacro -log-error (format-string &rest args)
-  "Log an error, with `format' and FORMAT-STRING and ARGS, at level 1.
-Like the other logging macros, it does not evaluate ARGS unless
-`egent-logging-level' allows the message."
+  "Log an error, calling `format' on FORMAT-STRING and ARGS."
   (declare (indent 1) (debug t))
   `(when (>= egent-logging-level 1)
      (-log-message "error" ,format-string (list ,@args))))
 
 (defmacro -log-warning (format-string &rest args)
-  "Log a warning, with `format' and FORMAT-STRING and ARGS, at level 2."
+  "Log a warning, calling `format' on FORMAT-STRING and ARGS."
   (declare (indent 1) (debug t))
   `(when (>= egent-logging-level 2)
      (-log-message "warning" ,format-string (list ,@args))))
 
 (defmacro -log-info (format-string &rest args)
-  "Log information, with `format' and FORMAT-STRING and ARGS, at level 3."
+  "Log information, calling `format' on FORMAT-STRING and ARGS."
   (declare (indent 1) (debug t))
   `(when (>= egent-logging-level 3)
      (-log-message "info" ,format-string (list ,@args))))
 
 (defmacro -log-debug (format-string &rest args)
-  "Log debugging information, with `format' and FORMAT-STRING and ARGS, at level 4."
+  "Log debugging information, calling `format' on FORMAT-STRING and ARGS."
   (declare (indent 1) (debug t))
   `(when (>= egent-logging-level 4)
      (-log-message "debug" ,format-string (list ,@args))))
@@ -328,22 +326,17 @@ resumed instead of creating a new one.")
   (buffer nil :documentation "The session buffer.")
   (status 'starting :documentation "\
 One of `starting', `ready', `busy' (during a prompt turn) or `dead'.")
-  (title nil :documentation "Title of the session, as given by the agent.")
   (updated nil :documentation "Time of the last activity, a Lisp time.")
-  (modes nil :documentation "\
-Available modes, a list of (ID NAME DESCRIPTION).")
-  (mode nil :documentation "Id of the current mode.")
-  (options nil :documentation "\
-Config options, a list of plists with keys :id, :name, :category,
-:type, :value and :choices.  The latter is a list of (VALUE . NAME).")
+  (title nil :documentation "Title of the session, as given by the agent.")
   (commands nil :documentation "\
 Available slash commands, an alist whose entries have the form
 (NAME (annotation . ANNOTATION) (description . DESCRIPTION)).  The
 annotation is shown next to the name when completing, for example a
 hint about the input the command takes.  Both are strings or nil.")
-  (usage nil :documentation "\
-Context usage, a plist with keys :used, :size and :cost.  The cost is
-a cons (AMOUNT . CURRENCY).")
+  (token-usage nil :documentation "\
+Context usage, a cons (USED . CONTEXT-SIZE) or nil.")
+  (token-cost nil :documentation "\
+Cost of the session so far, a cons (AMOUNT . CURRENCY) or nil.")
   (turn nil :documentation "Futur of the current prompt turn, if any.")
   (queue nil :documentation "Prompts waiting for the current turn to end."))
 
@@ -354,6 +347,9 @@ a cons (AMOUNT . CURRENCY).")
 (defvar-local -session nil
   "The session shown in the current buffer.")
 
+(defvar-local -session-cache nil
+  "Place to cache computed data for the current buffer session.")
+
 (defmacro -with-session-buffer (session &rest body)
   "Run BODY in the buffer of SESSION, if it is still live."
   (declare (indent 1) (debug t))
@@ -362,31 +358,20 @@ a cons (AMOUNT . CURRENCY).")
        (when (buffer-live-p ,buf)
          (with-current-buffer ,buf ,@body)))))
 
-(defun -futur-call (function &rest args)
-  "Call FUNCTION with ARGS and return the futur it returns.
-If FUNCTION signals an error, return a failed futur instead."
-  (condition-case err
-      (apply function args)
-    (t (futur-failed err))))
+(defun -report-failure (session what err)
+  "Show a notice in the buffer of SESSION about the failure ERR of WHAT.
+The notice reads \"WHAT failed: MESSAGE\", so WHAT describes the
+operation, for example \"Setting the option\".
 
-(defun -report-failure (session futur what &optional on-error)
-  "Show a notice in the buffer of SESSION if FUTUR fails.
-This is for futurs whose value is not needed, but whose failure the
-user should learn about.  The notice reads \"WHAT failed: MESSAGE\",
-so WHAT describes the operation, for example \"Setting the option\".
-If ON-ERROR is non-nil, call it with the error object after showing
-the notice, for example to clean up.  Don't wait for FUTUR.  The return
-value is unspecified."
-  (futur-bind futur
-              #'ignore
-              (lambda (err)
-                (-with-session-buffer session
-                  (-notice session
-                           (format "%s failed: %s" what
-                                   (error-message-string err))
-                           'egent-error)
-                  (when on-error (funcall on-error err)))
-                nil)))
+This is for the error handler of futurs whose value is not needed, but
+whose failure the user should learn about, as in
+
+  (futur-bind FUTUR #\='ignore
+              (lambda (err) (-report-failure SESSION \"Setting the option\" err)))"
+  (-with-session-buffer session
+    (-notice session
+             (format "%s failed: %s" what (error-message-string err))
+             'egent-error)))
 
 ;;; Backend protocol
 
@@ -1150,6 +1135,20 @@ shares the text and so the text properties."
     (-add-block 'notice `((text . ,text) (face . ,face)))
     nil))
 
+(defun -update-title (session title)
+  "Set the title of SESSION to TITLE, if it changed, and show it.
+The buffer name and the prompt reflect the title."
+  (unless (equal title (-session-title session))
+    (setf (-session-title session) title)
+    (-with-session-buffer session
+      (let ((name (-format-session egent-buffer-name session)))
+        ;; Keep a name made unique from NAME, such as NAME<2>.
+        (unless (string-match-p "\\`\\(?:<[0-9]+>\\)?\\'"
+                                (string-remove-prefix name (buffer-name)))
+          (rename-buffer name t)))
+      (-update-prompt))
+    (-refresh-session-menus session)))
+
 (defun -insert-chunk (session type text)
   "Show TEXT, a chunk of a streamed message, in SESSION's buffer.
 TYPE is `message' for agent messages, `thought' for agent thoughts or
@@ -1323,25 +1322,6 @@ prompt, as when it was given with a button or `egent-answer'."
   (dolist (block -pending-elicitations)
     (-resolve-elicitation block nil)))
 
-(defun -update-info (session &rest props)
-  "Update the information about SESSION.
-PROPS is a plist whose keys are among :title, :modes, :mode,
-:options, :commands and :usage, with values as described in the
-slots of `egent--session'.  Only the given properties change."
-  (while props
-    (let ((key (pop props))
-          (value (pop props)))
-      (pcase key
-        (:title (unless (equal value (-session-title session))
-                  (setf (-session-title session) value)
-                  (-update-names session)))
-        (:modes (setf (-session-modes session) value))
-        (:mode (setf (-session-mode session) value))
-        (:options (setf (-session-options session) value))
-        (:commands (setf (-session-commands session) value))
-        (:usage (setf (-session-usage session) value)))))
-  (-refresh-session-menus session))
-
 (defun -on-exit (session reason)
   "Report that the agent of SESSION terminated, for the given REASON."
   (unless (eq (-session-status session) 'dead)
@@ -1371,17 +1351,14 @@ slots of `egent--session'.  Only the given properties change."
             (-session-updated session) (let ((current-time-list nil))
                                          (current-time)))
       (-refresh-session-menus session)
-      (let ((turn (-futur-call #'-session-send-message session text)))
+      (let ((turn (condition-case err
+                      (-session-send-message session text)
+                    (t (futur-failed err)))))
         (setf (-session-turn session) turn)
-        (-report-failure session
-                         (futur-bind turn
-                                     (lambda (reason)
-                                       (-end-turn session turn reason)
-                                       nil)
-                                     (lambda (err)
-                                       (-end-turn session turn nil err)
-                                       nil))
-                         "Ending the prompt turn")))))
+        (futur-let* ((reason <- turn))
+          :on-error (lambda (err) (-end-turn session turn nil err))
+          (-end-turn session turn reason)
+          nil)))))
 
 (defun -end-turn (session turn reason &optional err)
   "Clean up after the prompt TURN of SESSION ended.
@@ -1609,11 +1586,6 @@ This intended as a member of `completion-at-point-functions'."
          ('dead ":Terminated"))
        (when (plusp queued) (format "[%s queued]" queued))))))
 
-(defun -option (session category)
-  "Return the config option of SESSION in CATEGORY, a string, if any."
-  (seq-find (lambda (o) (equal (plist-get o :category) category))
-            (-session-options session)))
-
 (defun -setting-value-name (session id)
   "Return the display name of the current value of setting ID of SESSION.
 Return nil if SESSION has no such setting."
@@ -1625,31 +1597,61 @@ Return nil if SESSION has no such setting."
                                         nil nil #'equal))
             value)))))
 
-(defun -header-item (string)
-  "Return STRING as an item of the header line, after a separator.
-Return nil if STRING is nil."
-  (when string
-    (concat " · " (string-replace "%" "%%" string))))
+(defvar -header-line-separator " · ")
+
+(defun -header-line-item (text)
+  "Return TEXT as an item of the header line, after a separator.
+Return the empty string if TEXT is nil."
+  (if text
+      (concat -header-line-separator (string-replace "%" "%%" text))
+    ""))
+
+(defun -header-line-title ()
+  "Return the title item of the header line."
+  (with-memoization (alist-get 'title -session-cache)
+    (-header-line-item (-session-title -session))))
+
+(defun -header-line-mode ()
+  "Return the mode item of the header line."
+  (with-memoization (alist-get 'mode -session-cache)
+    (-header-line-item
+     (when-let* ((mode (-setting-value-name -session "mode")))
+       (concat "mode: " mode)))))
+
+(defun -header-line-model ()
+  "Return the model item of the header line."
+  (with-memoization (alist-get 'model -session-cache)
+    (-header-line-item
+     (when-let* ((model (-setting-value-name -session "model")))
+       (concat "model: " model)))))
+
+(defun -header-line-context ()
+  "Return the context usage item of the header line."
+  (with-memoization (alist-get 'context -session-cache)
+    (-header-line-item
+     (pcase (-session-token-usage -session)
+       (`(,used . ,size)
+        (format "context: %s/%s"
+                (file-size-human-readable used 'si)
+                (file-size-human-readable size 'si)))))))
+
+(defun -header-line-cost ()
+  "Return the cost item of the header line."
+  (with-memoization (alist-get 'cost -session-cache)
+    (-header-line-item
+     (pcase (-session-token-cost -session)
+       (`(,amount . ,currency)
+        (format "cost: %.2f %s" amount currency))))))
 
 (defvar -header-line-format
   '(-session
     ((:propertize (:eval (symbol-name (car (-session-provider -session))))
                   face bold)
-     (:eval (-header-item (-session-title -session)))
-     (:eval (when-let* ((mode (-setting-value-name -session "mode")))
-              (-header-item (concat "mode: " mode))))
-     (:eval (when-let* ((model (-setting-value-name -session "model")))
-              (-header-item (concat "model: " model))))
-     (:eval (let* ((usage (-session-usage -session))
-                   (used (plist-get usage :used))
-                   (size (plist-get usage :size)))
-              (when (and used size)
-                (-header-item
-                 (format "context: %s/%s"
-                         (file-size-human-readable used 'si)
-                         (file-size-human-readable size 'si))))))
-     (:eval (when-let* ((cost (plist-get (-session-usage -session) :cost)))
-              (-header-item (format "cost: %.2f %s" (car cost) (cdr cost)))))))
+     (:eval (-header-line-title))
+     (:eval (-header-line-mode))
+     (:eval (-header-line-model))
+     (:eval (-header-line-context))
+     (:eval (-header-line-cost))))
   "Header line of session buffers, a mode line construct.")
 (put '-header-line-format 'risky-local-variable t)
 
@@ -1726,12 +1728,6 @@ it instead.
     (run-at-time 0 nil #'-refresh-session-menus)))
 
 ;;; Commands
-
-(defun -provider-available-p (provider)
-  "Return non-nil if the program of PROVIDER exists.
-PROVIDER is an element of `egent-providers'."
-  (let ((command (plist-get (cdr provider) :command)))
-    (or (not command) (executable-find (car command)))))
 
 (defun -providers ()
   "Return the providers of the current context.
@@ -1885,8 +1881,9 @@ completion and then looks up the chosen one."
        sessions)
       (_
        (let ((sessions (futur-blocking-wait-to-get-result
-                        (-futur-call (lambda ()
-                                       (-provider-sessions provider (cdr key))))
+                        (condition-case err
+                            (-provider-sessions provider (cdr key))
+                          (t (futur-failed err)))
                         (lambda (err)
                           (-log-error "Listing the sessions of %s failed: %s"
                                       provider (error-message-string err))
@@ -1968,21 +1965,19 @@ starts are queued."
                                (if id "Resuming" "Starting")
                                provider (abbreviate-file-name directory))))
     (-refresh-session-menus session)
-    (-report-failure
-     session
-     (futur-bind (-futur-call #'-session-start session)
-                 (lambda (_)
-                   (unless (eq (-session-status session) 'dead)
-                     (setf (-session-status session) 'ready)
-                     (-notice session (if id "Session resumed." "Session started."))
-                     (-refresh-session-menus session)
-                     (-next-prompt session))
-                   nil))
-     "Starting the session"
-     (lambda (_)
-       (setf (-session-status session) 'dead)
-       (-session-close session)
-       (-refresh-session-menus session)))
+    (futur-let* ((_ <- (condition-case err
+                           (-session-start session)
+                         (t (futur-failed err)))))
+      :on-error (lambda (err)
+                  (-report-failure session "Starting the session" err)
+                  (setf (-session-status session) 'dead)
+                  (-session-close session)
+                  (-refresh-session-menus session))
+      (unless (eq (-session-status session) 'dead)
+        (setf (-session-status session) 'ready)
+        (-notice session (if id "Session resumed." "Session started."))
+        (-refresh-session-menus session)
+        (-next-prompt session)))
     buffer))
 
 (defun -format-session (template session)
@@ -1997,18 +1992,6 @@ TEMPLATE is a function called with SESSION, or a string for
        (?d . ,(file-name-nondirectory
                (directory-file-name (-session-directory session))))
        (?t . ,(or (-session-title session) "(untitled)"))))))
-
-(defun -update-names (session)
-  "Update the buffer name and prompt of SESSION, after a title change."
-  (let ((buffer (-session-buffer session)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (let ((name (-format-session egent-buffer-name session)))
-          ;; Keep a name made unique from NAME, such as NAME<2>.
-          (unless (string-match-p "\\`\\(?:<[0-9]+>\\)?\\'"
-                                  (string-remove-prefix name (buffer-name)))
-            (rename-buffer name t)))
-        (-update-prompt)))))
 
 (defun -current-session ()
   "Return the session of the current buffer, or signal an error."
@@ -2183,11 +2166,12 @@ The possible values, as in the `options' entry of the result of
                    (transient-args transient-current-command))))
     (if (null changes)
         (message "No settings changed")
-      (-report-failure
-       session
-       (futur-bind (-futur-call #'-session-set-options session changes)
-                   (lambda (_) (-refresh-session-menus session) nil))
-       "Setting the options"))))
+      (futur-let* ((_ <- (condition-case err
+                             (-session-set-options session changes)
+                           (t (futur-failed err)))))
+        :on-error (lambda (err)
+                    (-report-failure session "Setting the options" err))
+        (-refresh-session-menus session)))))
 
 (transient-define-prefix -settings-transient ()
   "Transient menu for `egent-session-settings'."
@@ -2217,12 +2201,12 @@ value is read with completion.  Press RET to apply the changes."
                            (alist-get 'options setting))))
      (list (cdr (assoc (completing-read "Model: " choices nil t) choices)))))
   (let ((session (-current-session)))
-    (-report-failure
-     session
-     (futur-bind (-futur-call #'-session-set-options session
-                              (list (cons "model" value)))
-                 (lambda (_) (-refresh-session-menus session) nil))
-     "Setting the model")))
+    (futur-let* ((_ <- (condition-case err
+                           (-session-set-options session (list (cons "model" value)))
+                         (t (futur-failed err)))))
+      :on-error (lambda (err)
+                  (-report-failure session "Setting the model" err))
+      (-refresh-session-menus session))))
 
 (defun egent-quit ()
   "Terminate the current session, keeping its buffer."
@@ -2357,22 +2341,23 @@ Keep showing the sessions known so far, and replace those of each
 provider as its answer comes in."
   (let ((buffer (current-buffer))
         (directory list-buffers-directory))
-    (setq -saved-sessions (seq-filter (lambda (entry) (assq (car entry) (-providers)))
-                                      -saved-sessions)
-          -session-menu-pending 0)
-    (dolist (provider (seq-filter #'-provider-available-p (-providers)))
-      (let ((name (car provider))
-            (default-directory (or directory default-directory)))
-        (incf -session-menu-pending)
-        (futur-bind
-         (-futur-call (lambda ()
-                        (-provider-sessions name directory)))
-         (lambda (sessions)
-           (-update-saved-sessions buffer name sessions))
-         (lambda (err)
-           (-log-error "Listing the sessions of %s failed: %s"
-                       name (error-message-string err))
-           (-update-saved-sessions buffer name nil t)))))
+    (setq -saved-sessions (seq-filter (lambda (entry)
+                                        (assq (car entry) (-providers)))
+                                      -saved-sessions))
+    (setq -session-menu-pending 0)
+    (dolist (provider (-providers))
+      (incf -session-menu-pending)
+      (futur-let*
+          ((name (car provider))
+           (default-directory (or directory default-directory))
+           (sessions <- (condition-case err
+                            (-provider-sessions name directory)
+                          (t (futur-failed err)))))
+        :on-error (lambda (err)
+                    (-log-error "Listing the sessions of %s failed: %s"
+                                name (error-message-string err))
+                    (-update-saved-sessions buffer name nil t))
+        (-update-saved-sessions buffer name sessions)))
     (force-mode-line-update)))
 
 (defun -update-saved-sessions (buffer provider sessions &optional failed)
@@ -2461,9 +2446,12 @@ session of the current session buffer."
      (list session
            (read-string "Rename session to: "
                         nil nil (-session-title session)))))
-  (-report-failure session
-                   (-futur-call #'-session-rename session title)
-                   "Renaming the session"))
+  (futur-bind (condition-case err
+                  (-session-rename session title)
+                (t (futur-failed err)))
+              #'ignore
+              (lambda (err)
+                (-report-failure session "Renaming the session" err))))
 
 (defvar-keymap egent-session-menu-mode-map
   :doc "Keymap for `egent-session-menu-mode'."
@@ -2511,9 +2499,14 @@ same session, or move it to the top if the session is gone."
          (if (and id (not (eobp))) (point) (point-min)))))))
 
 (defun -refresh-session-menus (&optional session)
-  "Redisplay the session lists in windows, after SESSION changed.
-Skip the lists that do not show SESSION.  If SESSION is nil, as when
-there is no session to ask, redisplay all of them."
+  "Reset the cache of SESSION and redisplay the session lists in windows.
+Call this whenever SESSION changed, in particular when a backend
+updates its title, options, commands or usage.  Skip the lists that do
+not show SESSION.  If SESSION is nil, as when there is no session to
+ask, redisplay all of them and reset no cache."
+  (when session
+    (-with-session-buffer session
+      (setq -session-cache nil)))
   (dolist (buffer (seq-uniq (mapcar #'window-buffer (window-list-1 nil 'nomini t))))
     (with-current-buffer buffer
       (when (and (derived-mode-p 'egent-session-menu-mode)

@@ -86,8 +86,8 @@ command to put in front of that, as for `:wrapper'."
                    "Let me think."))
     (should (equal (alist-get 'text (egent--block-data (-block-of-type 'message)))
                    "Hello *world*"))
-    (should (equal (egent--session-usage -session)
-                   '(:used 15 :size 200000 :cost (0.25 . "USD"))))
+    (should (equal (egent--session-token-usage -session) '(15 . 200000)))
+    (should (equal (egent--session-token-cost -session) '(0.25 . "USD")))
     (should (string-match-p "cost: 0.25 USD" (-header-line)))))
 
 (ert-deftest egent-claude-permission-allow ()
@@ -178,11 +178,11 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-set-mode-option-title ()
   (-with-claude-session
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "plan"))) 5)
-    (should (equal (egent--session-mode -session) "plan"))
+    (should (equal (egent-claude--session-mode -session) "plan"))
     (should (string-match-p "mode: Plan" (-header-line)))
     (futur-blocking-wait-to-get-result
      (egent--session-set-options -session '(("model" . "haiku"))) 5)
-    (should (equal (plist-get (egent--option -session "model") :value) "haiku"))
+    (should (equal (egent-claude--session-model -session) "haiku"))
     (should (string-match-p "model: Haiku" (-header-line)))
     (should (string-match-p "model=haiku" (-stderr)))
     (futur-blocking-wait-to-get-result
@@ -191,7 +191,7 @@ command to put in front of that, as for `:wrapper'."
 
 (ert-deftest egent-claude-modes-and-thinking ()
   (-with-claude-session
-    (let ((modes (mapcar #'car (egent--session-modes -session))))
+    (let ((modes (mapcar #'car (egent-claude--available-modes -session))))
       (should (member "auto" modes))
       (should-not (member "bypassPermissions" modes))
       (should (equal (seq-take modes 3) '("default" "acceptEdits" "plan"))))
@@ -201,11 +201,11 @@ command to put in front of that, as for `:wrapper'."
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "auto"))) 5)
     (futur-blocking-wait-to-get-result
      (egent--session-set-options -session '(("model" . "legacy"))) 5)
-    (should-not (assoc "auto" (egent--session-modes -session)))
-    (-wait (lambda () (equal (egent--session-mode -session) "acceptEdits")))
+    (should-not (assoc "auto" (egent-claude--available-modes -session)))
+    (-wait (lambda () (equal (egent-claude--session-mode -session) "acceptEdits")))
     (futur-blocking-wait-to-get-result
      (egent--session-set-options -session '(("model" . "haiku"))) 5)
-    (should (assoc "auto" (egent--session-modes -session)))))
+    (should (assoc "auto" (egent-claude--available-modes -session)))))
 
 (ert-deftest egent-claude-allow-bypass ()
   (let* ((egent-providers `((fake :backend claude :allow-bypass t
@@ -215,7 +215,7 @@ command to put in front of that, as for `:wrapper'."
     (unwind-protect
         (with-current-buffer buffer
           (-wait (lambda () (eq (egent--session-status -session) 'ready)))
-          (should (assoc "bypassPermissions" (egent--session-modes -session)))
+          (should (assoc "bypassPermissions" (egent-claude--available-modes -session)))
           (should (member "--allow-dangerously-skip-permissions"
                           (process-command (egent-claude--session-process -session)))))
       (let ((kill-buffer-query-functions nil))
