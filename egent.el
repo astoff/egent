@@ -191,8 +191,8 @@ if the grammars are missing."
 (defface egent-error '((t :inherit error))
   "Face for errors.")
 
-(defface egent-permission '((t :inherit warning))
-  "Face for permission requests.")
+(defface egent-question '((t :inherit warning))
+  "Face for the headings of questions and permission requests.")
 
 (defgroup egent-icons nil
   "Icons used by Egent."
@@ -537,29 +537,6 @@ from a button right before it."
     (insert ?\[ (if full label (truncate-string-to-width label 20 nil nil t)) ?\])
     (buttonize-region start (point) action data help)))
 
-(defun -insert-option (label action data &optional description)
-  "Insert a line with a button showing LABEL, followed by DESCRIPTION.
-Clicking the button calls ACTION with DATA."
-  (unless (bolp) (insert ?\n))
-  (-insert-button label action data (or description "Answer") t)
-  (when description
-    (let ((start (point)))
-      (insert "  " description)
-      (add-face-text-property start (point) 'egent-activity))))
-
-(defun -insert-choice (choice)
-  "Insert CHOICE, the answer to a request of the agent."
-  (let ((start (point)))
-    (insert "→ " choice)
-    (add-face-text-property start (point) 'egent-activity)))
-
-(defun -insert-answer-hint ()
-  "Insert a hint of the command to answer a request of the agent."
-  (let ((start (point)))
-    (insert (substitute-command-keys
-             "  (or \\<egent-session-mode-map>\\[egent-answer])"))
-    (add-face-text-property start (point) 'egent-activity)))
-
 (defun -insert-body (text &optional face)
   "Insert TEXT as the details of a block, after its first line.
 If FACE is non-nil, apply it to TEXT."
@@ -744,36 +721,37 @@ screen lines, as displayed in a window showing the buffer."
       ('permission
        (let-alist data
          (insert "Permission request: ")
-         (add-face-text-property start (1- (point)) 'egent-permission)
-         (insert .title ?\n)
-         (if .choice
-             (-insert-choice .choice)
-           (dolist (option .options)
-             (-insert-button (plist-get option :name) #'-permission-button
-                             (cons block (plist-get option :id))
-                             (format "Answer “%s”" (plist-get option :name))))
-           (-insert-answer-hint))))
+         (add-face-text-property start (1- (point)) 'egent-question)
+         (insert .description ?\n)
+         ;; The buttons stay after the answer, but refuse to answer again.
+         (dolist (option .options)
+           (let-alist option
+             (-insert-button .name #'-permission-button (cons block .name)
+                             (format "Answer “%s”" .name))))))
       ('question
        (let-alist data
-         (insert (if .header (format "Question (%s):" .header) "Question:"))
-         (add-face-text-property start (point) 'egent-permission)
-         (insert ?\s .title ?\n)
-         (if .choice
-             (-insert-choice .choice)
+         (insert (if .name (format "Question (%s):" .name) "Question:"))
+         (add-face-text-property start (point) 'egent-question)
+         (insert ?\s .description)
+         (let* ((char (if .multiple ?■ ?●))
+                (bullet (if (char-displayable-p char) char ?-)))
            (dolist (option .options)
-             (let ((label (plist-get option :label)))
-               (-insert-option (if .multiple
-                                   (concat (if (member label .selected) "✓ " "  ")
-                                           label)
-                                 label)
-                               #'-question-button (cons block label)
-                               (plist-get option :description))))
-           (-insert-option "Other…" #'-question-button (list block)
-                           "Type an answer")
-           (when .multiple
-             (-insert-option "Done" #'-question-done-button block
-                             "Answer with the selected options"))
-           (-insert-answer-hint))))
+             (let-alist option
+               (insert ?\n bullet ?\s .name)
+               (when .description
+                 (let ((start (point)))
+                   (insert "  " .description)
+                   (add-face-text-property start (point) 'egent-activity)))))
+           ;; Whatever the options, the user can answer something else.
+           (when .options
+             (insert ?\n bullet " Something else")))
+         (let ((start (point)))
+           (insert "\n" (substitute-command-keys
+                         (format "Enter %s, \\[complete-symbol] completes."
+                                 (if .multiple
+                                     "one or more comma-separated options"
+                                   "one option"))))
+           (add-face-text-property start (point) 'shadow))))
       ('notice
        (let-alist data
          (insert .text)
@@ -1283,51 +1261,50 @@ completes with the answer, or nil if the request was cancelled."
                     (car (-session-provider session)) message (buffer-name)))))
      nil)))
 
-(defun -request-permission (session title options &optional tool-call-id)
+(defun -request-permission (session request &optional tool-call-id)
   "Ask the user's permission for an action of the agent of SESSION.
-TITLE describes the action.  OPTIONS is a list of plists with keys
-:id, :name and :kind, the possible answers.  TOOL-CALL-ID is the id
-of the tool call the request is about, if any.  Return a futur that
-completes with the id of the chosen option, or nil if the request
-was cancelled."
+REQUEST is an alist with the keys `description', which describes the
+action, and `options', the possible answers, a list of alists with the
+key `name'.  TOOL-CALL-ID is the id of the tool call the request is
+about, if any.  Return a futur that completes with the name of the
+chosen option, or nil if the request was cancelled."
   (-with-session-buffer session
     (when-let* ((tool (and tool-call-id
                            (gethash (cons 'tool tool-call-id) -blocks))))
       (-set-block-hidden tool nil)))
-  (-add-elicitation session 'permission
-                    `((title . ,title) (options . ,options))
-                    (format "requests permission: %s" title)))
+  (-add-elicitation session 'permission request
+                    (format "requests permission: %s"
+                            (alist-get 'description request))))
 
-(defun -ask-question (session question options &optional header multiple)
+(defun -ask-question (session question)
   "Ask QUESTION to the user on behalf of the agent of SESSION.
-OPTIONS is a list of plists with keys :label and :description, the
-suggested answers; the user can also type an arbitrary answer.  HEADER
-is a short label of the question, or nil.  If MULTIPLE is non-nil, the
-user can choose several options.  Return a futur that completes with
-the answer, a string or, if MULTIPLE, a list of strings, or nil if the
+QUESTION is an alist with the keys `description', the text of the
+question; `name', a short label of it, or nil; `options', the suggested
+answers, a list of alists with the keys `name' and `description'; and
+`multiple', non-nil if the user can choose several options.  The user can
+also type an arbitrary answer.  Return a futur that completes with the
+answer, a string or, if `multiple', a list of strings, or nil if the
 question was cancelled."
-  (-add-elicitation session 'question
-                    `((title . ,question) (header . ,header)
-                      (options . ,options) (multiple . ,multiple))
-                    (format "asks: %s" question)))
+  (-add-elicitation session 'question question
+                    (format "asks: %s" (alist-get 'description question))))
 
-(defun -resolve-elicitation (block answer)
+(defun -resolve-elicitation (block answer &optional echo)
   "Answer the permission request or question of BLOCK with ANSWER.
-ANSWER is an option id for a permission request, and a string or list
-of strings for a question.  ANSWER nil means the request was cancelled."
+ANSWER is the name of an option, or for a question that allows several
+answers a list of them.  A question can also be answered with any other
+string.  ANSWER nil means the request was cancelled.
+If ECHO is non-nil, show the answer as if the user had typed it at the
+prompt, as when it was given with a button or `egent-answer'."
   (let* ((data (-block-data block))
-         (futur (alist-get 'futur data)))
+         (futur (alist-get 'futur data))
+         (text (if (listp answer) (string-join answer ", ") answer)))
     (when (memq block -pending-elicitations)
       (setq -pending-elicitations (delq block -pending-elicitations))
-      (setf (alist-get 'choice (-block-data block))
-            (cond ((null answer) "Cancelled")
-                  ((eq (-block-type block) 'question)
-                   (if (listp answer) (string-join answer ", ") answer))
-                  (t (plist-get (seq-find (lambda (o)
-                                            (equal (plist-get o :id) answer))
-                                          (alist-get 'options data))
-                                :name))))
+      ;; Having a choice marks the request as answered.
+      (setf (alist-get 'choice (-block-data block)) (or answer 'cancelled))
       (-redisplay-block block)
+      (when (and echo answer)
+        (-add-block 'user `((text . ,text))))
       (force-mode-line-update)
       (futur-deliver-value futur answer))))
 
@@ -1337,58 +1314,9 @@ of strings for a question.  ANSWER nil means the request was cancelled."
     (user-error "This request was already answered")))
 
 (defun -permission-button (data)
-  "Answer a permission request; DATA is (BLOCK . OPTION-ID)."
+  "Answer a permission request; DATA is (BLOCK . OPTION-NAME)."
   (-check-pending (car data))
-  (-resolve-elicitation (car data) (cdr data)))
-
-(defun -read-answer (block)
-  "Read an answer to the question of BLOCK in the minibuffer.
-The user can choose among the options, or type another answer."
-  (let-alist (-block-data block)
-    (let* ((labels (mapcar (lambda (o) (plist-get o :label)) .options))
-           (completion-extra-properties
-            `(:annotation-function
-              ,(lambda (label)
-                 (when-let* ((option (seq-find (lambda (o)
-                                                 (equal (plist-get o :label) label))
-                                               .options))
-                             (description (plist-get option :description)))
-                   (concat "  " description)))))
-           (prompt (concat .title " ")))
-      (if .multiple
-          (or (completing-read-multiple
-               prompt labels nil nil
-               (when .selected (concat (string-join .selected ", ") ", ")))
-              (user-error "No answer given"))
-        (let ((answer (completing-read prompt labels)))
-          (when (string-empty-p answer)
-            (user-error "No answer given"))
-          answer)))))
-
-(defun -question-button (data)
-  "Choose an option of a question; DATA is (BLOCK . LABEL).
-If the question allows several options, toggle the option instead.
-If LABEL is nil, read the answer in the minibuffer."
-  (pcase-let ((`(,block . ,label) data))
-    (-check-pending block)
-    (let-alist (-block-data block)
-      (cond ((null label) (-resolve-elicitation block (-read-answer block)))
-            ((not .multiple) (-resolve-elicitation block label))
-            (t (setf (alist-get 'selected (-block-data block))
-                     (if (member label .selected)
-                         (remove label .selected)
-                       ;; Keep the order of the options.
-                       (seq-filter (lambda (l) (or (equal l label) (member l .selected)))
-                                   (mapcar (lambda (o) (plist-get o :label))
-                                           .options))))
-               (-redisplay-block block))))))
-
-(defun -question-done-button (block)
-  "Answer the question of BLOCK with the selected options."
-  (-check-pending block)
-  (-resolve-elicitation block
-                        (or (alist-get 'selected (-block-data block))
-                            (user-error "No option selected"))))
+  (-resolve-elicitation (car data) (cdr data) t))
 
 (defun -cancel-elicitations ()
   "Answer all pending permission requests and questions as cancelled."
@@ -1566,17 +1494,14 @@ the previous prompts."
 (defun -typed-answer (block text)
   "Return the answer that TEXT, typed at the prompt, gives to BLOCK.
 BLOCK is a pending permission request or question.  For a permission
-request, TEXT must be the name of an option, and the answer is its id.
+request, TEXT must be the name of an option, ignoring case.
 Return nil if TEXT is not a valid answer."
   (let-alist (-block-data block)
     (pcase (-block-type block)
       ('question (if .multiple (split-string text "[ \t]*,[ \t]*" t) text))
       ('permission
-       (cdr (assoc-string text
-                          (mapcar (lambda (o) (cons (plist-get o :name)
-                                                    (plist-get o :id)))
-                                  .options)
-                          t))))))
+       (assoc-string text (mapcar (lambda (o) (alist-get 'name o)) .options)
+                     t)))))
 
 (defun -send-input (_proc input)
   "Send INPUT, typed at the prompt, to the current session.
@@ -1600,8 +1525,7 @@ instead."
           (answer (-resolve-elicitation block answer))
           (t (-notice -session
                       (format "Answer one of: %s"
-                              (mapconcat (lambda (o)
-                                           (or (plist-get o :name) (plist-get o :label)))
+                              (mapconcat (lambda (o) (alist-get 'name o))
                                          (alist-get 'options (-block-data block))
                                          ", "))
                       'egent-error)))))
@@ -1621,42 +1545,56 @@ the empty string, so that RET on them sends nothing."
   "Complete the word at point in the prompt input.
 A word starting with a slash at the beginning of the input completes to
 the slash commands of the agent; one starting with @ completes to file
-names.  This is a member of `completion-at-point-functions'."
+names.  If there is a question pending, the possible answers are
+offered.
+
+This intended as a member of `completion-at-point-functions'."
   (when-let* ((session -session)
               (pmark (process-mark (get-buffer-process (current-buffer))))
-              ((<= pmark (point)))
+              (_ (<= pmark (point)))
               (start (save-excursion
                        (skip-chars-backward "^ \t\n" pmark)
                        (point)))
               (end (save-excursion
                      (skip-chars-forward "^ \t\n")
                      (point))))
-    (pcase (char-after start)
-      ((and ?/ (guard (= start pmark)))
-       (let* ((commands (-session-commands session))
-              (metadata `(metadata
-                          (category . egent-command)
-                          (annotation-function
-                           . ,(lambda (name)
-                                (let-alist (cdr (assoc name commands))
-                                  (when .annotation (concat " " .annotation)))))
-                          (company-doc-buffer
-                           . ,(lambda (name)
-                                (let-alist (cdr (assoc name commands))
-                                  (when .description
-                                    (with-current-buffer (get-buffer-create " *egent-doc*")
-                                      (erase-buffer)
-                                      (insert .description)
-                                      (unless (search-backward "\n" nil t)
-                                        (fill-region (point-min) (point-max)))
-                                      (current-buffer)))))))))
-         (list (1+ start) end
-               (lambda (string predicate action)
-                 (if (eq action 'metadata)
-                     metadata
-                   (complete-with-action action commands string predicate))))))
-      (?@
-       (list (1+ start) end #'completion-file-name-table)))))
+    (cond
+     ((and (= start pmark) (eq (char-after start) ?/))
+      (let* ((commands (-session-commands session))
+             (metadata `(metadata
+                         (category . egent-command)
+                         (annotation-function
+                          . ,(lambda (name)
+                               (let-alist (cdr (assoc name commands))
+                                 (when .annotation (concat " " .annotation)))))
+                         (company-doc-buffer
+                          . ,(lambda (name)
+                               (let-alist (cdr (assoc name commands))
+                                 (when .description
+                                   (with-current-buffer (get-buffer-create " *egent-doc*")
+                                     (erase-buffer)
+                                     (insert .description)
+                                     (unless (search-backward "\n" nil t)
+                                       (fill-region (point-min) (point-max)))
+                                     (current-buffer)))))))))
+        (list (1+ start) end
+              (lambda (string predicate action)
+                (if (eq action 'metadata)
+                    metadata
+                  (complete-with-action action commands string predicate))))))
+     ((eq (char-after start) ?@)
+      (list (1+ start) end #'completion-file-name-table))
+     (-pending-elicitations
+      (let* ((block (car -pending-elicitations))
+             (cands (mapcar (lambda (o) (alist-get 'name o))
+                            (alist-get 'options (-block-data block)))))
+        (list start end
+              (lambda (string pred action)
+                (if (eq action 'metadata)
+                    `(metadata
+                      (category . egent-answer)
+                      (display-sort-function . ,#'identity))
+                  (complete-with-action action cands string pred)))))))))
 
 (defun -mode-line-process ()
   "Return the status shown in the mode line of a session buffer."
@@ -2097,20 +2035,37 @@ TEMPLATE is a function called with SESSION, or a string for
 (defun egent-answer ()
   "Answer the oldest pending permission request or question of the session."
   (interactive nil egent-session-mode)
-  (let ((block (or (car -pending-elicitations)
-                   (user-error "No pending permission request or question"))))
-    (-resolve-elicitation
-     block
-     (if (eq (-block-type block) 'question)
-         (-read-answer block)
-       (let* ((options (alist-get 'options (-block-data block)))
-              (name (completing-read
-                     (format "%s: " (alist-get 'title (-block-data block)))
-                     (mapcar (lambda (o) (plist-get o :name)) options)
-                     nil t)))
-         (plist-get (seq-find (lambda (o) (equal (plist-get o :name) name))
-                              options)
-                    :id))))))
+  (let* ((block (or (car -pending-elicitations)
+                    (user-error "No pending permission request or question")))
+         (data (-block-data block))
+         (options (alist-get 'options data))
+         (names (mapcar (lambda (o) (alist-get 'name o)) options))
+         (table (lambda (string predicate action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (category . egent-answer)
+                        (display-sort-function . identity)
+                        (cycle-sort-function . identity)
+                        (annotation-function
+                         . ,(lambda (name)
+                              (when-let*
+                                  ((option (car (any (lambda (o)
+                                                       (equal (alist-get 'name o) name))
+                                                     options)))
+                                   (description (alist-get 'description option)))
+                                (concat "  " description)))))
+                    (complete-with-action action names string predicate))))
+         (prompt (if-let* ((description (alist-get 'description data)))
+                     (concat description " ") "Answer: "))
+         (mustmatch (eq (-block-type block) 'permission))
+         (answer (if (alist-get 'multiple data)
+                     (or (completing-read-multiple prompt table nil mustmatch)
+                         (user-error "No answer given"))
+                   (let ((answer (completing-read prompt table nil mustmatch)))
+                     (when (string-empty-p answer)
+                       (user-error "No answer given"))
+                     answer))))
+    (-resolve-elicitation block answer t)))
 
 ;;; Session settings
 
@@ -2345,7 +2300,7 @@ has no id yet."
           (vector
            (propertize state 'face
                        (pcase state
-                         ((or "permission" "question") 'egent-permission)
+                         ((or "permission" "question") 'egent-question)
                          ("working" 'egent-activity)
                          ("terminated" 'shadow)
                          (_ 'default)))

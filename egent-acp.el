@@ -247,12 +247,6 @@ Then show the tool call.  Return the tool call id."
       ("_auth/status_update")
       (_ (egent--log-warning "Unhandled notification: %S" notification)))))
 
-(defun -permission-options (options)
-  "Convert the ACP permission OPTIONS for `egent--request-permission'."
-  (mapcar (lambda (o)
-            (let-alist o (list :id .optionId :name .name :kind .kind)))
-          options))
-
 (defun -handle-request (session request)
   "Handle an incoming REQUEST from the agent of SESSION."
   (let-alist request
@@ -264,15 +258,22 @@ Then show the tool call.  Return the tool call id."
                                     (gethash tool-call-id
                                              (-session-tool-calls session)))
                          "Tool call")))
-         (futur-bind (egent--request-permission session title
-                                          (-permission-options .params.options)
-                                          tool-call-id)
-                     (lambda (option-id)
-                       (-respond session id
-                                     `((outcome . ,(if option-id
-                                                       `((outcome . "selected")
-                                                         (optionId . ,option-id))
-                                                     '((outcome . "cancelled"))))))
+         (futur-bind (egent--request-permission
+                      session
+                      `((description . ,title)
+                        (options . ,(mapcar (lambda (o) `((name . ,(alist-get 'name o))))
+                                            .params.options)))
+                      tool-call-id)
+                     (lambda (name)
+                       (let ((option (and name
+                                          (seq-find (lambda (o)
+                                                      (equal (alist-get 'name o) name))
+                                                    .params.options))))
+                         (-respond session id
+                                   `((outcome . ,(if option
+                                                     `((outcome . "selected")
+                                                       (optionId . ,(alist-get 'optionId option)))
+                                                   '((outcome . "cancelled")))))))
                        nil))))
       ("fs/read_text_file"
        (condition-case err

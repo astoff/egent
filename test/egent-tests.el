@@ -154,7 +154,7 @@ This handles the constructs of `egent--header-line-format', since
       (egent-answer))
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
-      (should (string-match-p "→ Allow" text))
+      (should (string-match-p "^[^\n]*> Allow$" text))
       (should (string-match-p "✓ Edit file.txt" text))
       (should (string-match-p "✓ Edit" text))
       (should (string-match-p "Choice: yes" text)))))
@@ -168,9 +168,14 @@ This handles the constructs of `egent--header-line-format', since
     (push-button (1- (point)))
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
-      (should (string-match-p "→ Reject" text))
+      (should (string-match-p "^[^\n]*> Reject$" text))
       (should (string-match-p "✗ Edit file.txt" text))
-      (should (string-match-p "Choice: no" text)))))
+      (should (string-match-p "Choice: no" text))
+      ;; The buttons stay, but don't answer again.
+      (should (string-match-p "\\[Allow\\] \\[Reject\\]" text))
+      (goto-char (point-min))
+      (search-forward "[Allow]")
+      (should-error (push-button (1- (point))) :type 'user-error))))
 
 (ert-deftest egent-permission-cancel ()
   (-with-session
@@ -179,58 +184,64 @@ This handles the constructs of `egent--header-line-format', since
     (egent-cancel)
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
-      (should (string-match-p "→ Cancelled" text))
       (should (string-match-p "Choice: cancelled" text))
       (should (string-match-p "^Cancelled\\.$" text)))))
 
 ;; The fake agent does not ask questions, so ask them directly.
 (defconst -question-options
-  '((:label "Red" :description "A warm color") (:label "Blue")))
+  '(((name . "Red") (description . "A warm color")) ((name . "Blue"))))
 
-(ert-deftest egent-question-button ()
+(defun -ask (session description &optional options name multiple)
+  "Ask a question in SESSION, return the futur of the answer.
+DESCRIPTION is the question, OPTIONS the alists of the suggested answers,
+NAME a short label for the question; if MULTIPLE, several can be chosen."
+  (egent--ask-question session `((description . ,description) (name . ,name)
+                                 (options . ,options) (multiple . ,multiple))))
+
+(ert-deftest egent-question-layout ()
   (-with-session
-    (let ((futur (egent--ask-question -session "Which?" -question-options "Color")))
-      (should (string-match-p "Question (Color): Which\\?\n\\[Red\\]  A warm color\n\\[Blue\\]\n\\[Other…\\]  Type an answer"
-                              (-visible-text)))
+    (let ((futur (-ask -session "Which?" -question-options "Color")))
+      (should (string-match-p
+               (concat "Question (Color): Which\\?\n"
+                       "[■●-] Red  A warm color\n[■●-] Blue\n[■●-] Something else\n"
+                       "Enter one option, .* completes\\.")
+               (-visible-text)))
+      ;; The comment is in the shadow face, and stays when answered.
       (goto-char (point-min))
-      (search-forward "[Blue]")
-      (push-button (1- (point)))
+      (search-forward "Enter one")
+      (should (eq (get-text-property (match-beginning 0) 'face) 'shadow))
+      (-send "Blue" t)
       (should (equal (futur-blocking-wait-to-get-result futur 5) "Blue"))
-      (should (string-match-p "→ Blue" (-visible-text)))
-      (should-not egent--pending-elicitations))))
+      (let ((text (-visible-text)))
+        (should (string-match-p "[■●-] Red  A warm color\n[■●-] Blue\n[■●-] Something else" text))
+        (should (string-match-p "Enter one option" text))))
+    ;; A question without options takes just text.
+    (let ((futur (-ask -session "Why?" nil)))
+      (should (string-match-p "Question: Why\\?\nEnter one option" (-visible-text)))
+      (-send "Because" t)
+      (should (equal (futur-blocking-wait-to-get-result futur 5) "Because")))
+    (let ((futur (-ask -session "Which?" -question-options nil t)))
+      (should (string-match-p "Enter one or more comma-separated options, .* completes\\."
+                              (-visible-text)))
+      (-send "Red, Blue" t)
+      (should (equal (futur-blocking-wait-to-get-result futur 5) '("Red" "Blue"))))))
 
 (ert-deftest egent-question-other ()
   (-with-session
-    (let ((futur (egent--ask-question -session "Which?" -question-options)))
+    (let ((futur (-ask -session "Which?" -question-options)))
       (should (string-match-p "Question: Which\\?" (-visible-text)))
       (cl-letf (((symbol-function 'completing-read)
                  (lambda (&rest _) "Green")))
         (egent-answer))
       (should (equal (futur-blocking-wait-to-get-result futur 5) "Green"))
-      (should (string-match-p "→ Green" (-visible-text))))))
-
-(ert-deftest egent-question-multiple ()
-  (-with-session
-    (let ((futur (egent--ask-question -session "Which?" -question-options nil t)))
-      (goto-char (point-min))
-      ;; Selecting toggles, in the order of the options.
-      (dolist (label '("Blue" "Red"))
-        (goto-char (point-min))
-        (search-forward label)
-        (push-button (1- (point))))
-      (should (string-match-p "\\[✓ Red\\]  A warm color\n\\[✓ Blue\\]\n" (-visible-text)))
-      (goto-char (point-min))
-      (search-forward "[Done]")
-      (push-button (1- (point)))
-      (should (equal (futur-blocking-wait-to-get-result futur 5) '("Red" "Blue")))
-      (should (string-match-p "→ Red, Blue" (-visible-text))))))
+      (should (string-match-p "^[^\n]*> Green$" (-visible-text))))))
 
 (ert-deftest egent-question-cancel ()
   (-with-session
-    (let ((futur (egent--ask-question -session "Which?" -question-options)))
+    (let ((futur (-ask -session "Which?" -question-options)))
       (egent--cancel-elicitations)
       (should (null (futur-blocking-wait-to-get-result futur 5)))
-      (should (string-match-p "→ Cancelled" (-visible-text))))))
+      (should-not egent--pending-elicitations))))
 
 (ert-deftest egent-permission-typed-answer ()
   (-with-session
@@ -244,19 +255,19 @@ This handles the constructs of `egent--header-line-format', since
     ;; The name of an option answers, ignoring case.
     (-send "allow")
     (let ((text (-visible-text)))
-      (should (string-match-p "→ Allow" text))
+      (should-not (string-match-p "→" text))
       (should (string-match-p "Choice: yes" text)))
     (should (null (egent--session-queue -session)))))
 
 (ert-deftest egent-question-typed-answer ()
   (-with-session
-    (let ((futur (egent--ask-question -session "Which?" -question-options)))
+    (let ((futur (-ask -session "Which?" -question-options)))
       (-send "Green" t)
       (should (equal (futur-blocking-wait-to-get-result futur 5) "Green"))
-      (should (string-match-p "→ Green" (-visible-text)))
+      (should-not (string-match-p "→" (-visible-text)))
       ;; The answer is not a prompt.
       (should (null (egent--session-queue -session))))
-    (let ((futur (egent--ask-question -session "Which?" -question-options nil t)))
+    (let ((futur (-ask -session "Which?" -question-options nil t)))
       (-send "Red, Green" t)
       (should (equal (futur-blocking-wait-to-get-result futur 5) '("Red" "Green"))))))
 
@@ -495,6 +506,30 @@ This handles the constructs of `egent--header-line-format', since
             (should (eq (car args) 'fake))
             (should (equal (cadr args) root))
             (should (equal (caddr args) ""))))))))
+
+(ert-deftest egent-completion-answers ()
+  (-with-session
+    (let ((futur (-ask -session "Which?" -question-options)))
+      (goto-char (point-max))
+      (insert "Bl")
+      (pcase-let ((`(,start ,end ,table) (egent--completion-at-point)))
+        (should (equal (buffer-substring start end) "Bl"))
+        (should (equal (all-completions "" table) '("Red" "Blue"))))
+      (completion-at-point)
+      (should (string-suffix-p "fake> Blue" (buffer-string)))
+      (egent--cancel-elicitations)
+      (futur-blocking-wait-to-get-result futur 5))
+    ;; With several answers, the one at point is completed.
+    (let ((futur (-ask -session "Which?" -question-options nil t)))
+      (goto-char (point-max))
+      (insert "Red, B")
+      (pcase-let ((`(,start ,end ,_) (egent--completion-at-point)))
+        (should (equal (buffer-substring start end) "B")))
+      (egent--cancel-elicitations)
+      (futur-blocking-wait-to-get-result futur 5))
+    ;; Without a pending request, plain words have no completion.
+    (goto-char (point-max))
+    (should-not (egent--completion-at-point))))
 
 (ert-deftest egent-completion-at-point ()
   (-with-session

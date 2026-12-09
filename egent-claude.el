@@ -587,13 +587,16 @@ ID is the id of the control request."
                (let-alist (car questions)
                  (futur-let* ((answer
                                <- (egent--ask-question
-                                   session .question
-                                   (mapcar (lambda (o)
-                                             (let-alist o
-                                               (list :label .label
-                                                     :description .description)))
-                                           .options)
-                                   .header .multiSelect)))
+                                   session
+                                   `((name . ,.header)
+                                     (description . ,.question)
+                                     (options
+                                      . ,(mapcar (lambda (o)
+                                                   (let-alist o
+                                                     `((name . ,.label)
+                                                       (description . ,.description))))
+                                                 .options))
+                                     (multiple . ,.multiSelect)))))
                    (if (null answer)
                        :cancelled
                      (ask (cdr questions)
@@ -627,20 +630,24 @@ ID is the id of the control request."
                                        :title)
                         .tool_name))
              (suggestions .permission_suggestions)
+             ;; The options as (ID . NAME).
              (options (append
-                       (list (list :id "allow" :name "Allow" :kind "allow_once"))
+                       (list '("allow" . "Allow"))
                        (when (and suggestions (> (length suggestions) 0)
                                   (not .suppress_always_allow_rule))
-                         (list (list :id "allow_always"
-                                     :name (-suggestion-name suggestions)
-                                     :kind "allow_always")))
-                       (list (list :id "deny" :name "Deny" :kind "reject_once"))))
-             (futur (egent--request-permission session title options .tool_use_id)))
+                         (list (cons "allow_always" (-suggestion-name suggestions))))
+                       (list '("deny" . "Deny"))))
+             (futur (egent--request-permission
+                     session
+                     `((description . ,title)
+                       (options . ,(mapcar (lambda (o) `((name . ,(cdr o)))) options)))
+                     .tool_use_id)))
         (puthash id futur (-session-permissions session))
         (futur-bind futur
-                    (lambda (answer)
+                    (lambda (name)
                       (remhash id (-session-permissions session))
-                      (-permission-allow session id suggestions answer)
+                      (-permission-allow session id suggestions
+                                         (car (rassoc name options)))
                       nil))))))
 
 ;;; Incoming frames

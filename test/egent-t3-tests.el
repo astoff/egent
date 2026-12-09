@@ -242,9 +242,7 @@ If ID is an existing item id, update that item."
     (-send "ask" t)
     (-wait (lambda () egent--pending-elicitations))
     (should (string-match-p "Question (Color): Which?" (-visible-text)))
-    (goto-char (point-min))
-    (search-forward "[Blue]")
-    (push-button (1- (point)))
+    (egent-tests--send "Blue" t)
     (-wait #'-idle-p)
     (should (string-match-p "You chose Blue" (-visible-text)))))
 

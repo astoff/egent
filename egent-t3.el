@@ -768,7 +768,7 @@ Return a futur."
                   (concat (or (plist-get item :title) "Approval requested")
                           (if (string-empty-p text) "" (concat "\n" text))
                           "\nApprove or deny it in the T3 web UI.")
-                  'egent-permission)))
+                  'egent-question)))
       ("user_input_request"
        (when (equal (plist-get item :status) "waiting")
          (egent--report-failure session (-answer-questions session)
@@ -827,13 +827,14 @@ Return a futur of the answer."
   (let ((multiple (eq (plist-get question :multiSelect) t)))
     (futur-let* ((answer <- (egent--ask-question
                              session
-                             (plist-get question :question)
-                             (mapcar (lambda (o)
-                                       (list :label (plist-get o :label)
-                                             :description (plist-get o :description)))
-                                     (-list (plist-get question :options)))
-                             (plist-get question :header)
-                             multiple)))
+                             `((name . ,(plist-get question :header))
+                               (description . ,(plist-get question :question))
+                               (options
+                                . ,(mapcar (lambda (o)
+                                             `((name . ,(plist-get o :label))
+                                               (description . ,(plist-get o :description))))
+                                           (-list (plist-get question :options))))
+                               (multiple . ,multiple)))))
       (unless answer
         (error "Question not answered"))
       (if multiple (vconcat answer) answer))))

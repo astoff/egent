@@ -101,7 +101,7 @@ command to put in front of that, as for `:wrapper'."
     (-answer "Allow")
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
-      (should (string-match-p "→ Allow" text))
+      (should (string-match-p "^[^\n]*> Allow$" text))
       (should (string-match-p "✓ Edit" text))
       (should (string-match-p "Edited\\." text)))
     (should (string-match-p "\"behavior\": \"allow\"" (-stderr)))
