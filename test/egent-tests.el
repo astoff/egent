@@ -288,9 +288,9 @@ This handles the constructs of `egent--header-line-format', since
 
 (ert-deftest egent-options ()
   (-with-session
-    (egent-set-option "model" "smart")
+    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("model" . "smart"))) 5)
     (-wait (lambda () (string-match-p "model: Smart" (-header-line))))
-    (egent-set-mode "code")
+    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "code"))) 5)
     (-wait (lambda () (string-match-p "mode: Code" (-header-line))))))
 
 (ert-deftest egent-initial-config ()

@@ -78,13 +78,11 @@ def config_options():
     return [{"id": "model", "name": "Model", "category": "model",
              "type": "select", "currentValue": model,
              "options": [{"value": "fast", "name": "Fast"},
-                         {"value": "smart", "name": "Smart"}]}]
-
-
-def modes():
-    return {"currentModeId": mode,
-            "availableModes": [{"id": "ask", "name": "Ask"},
-                               {"id": "code", "name": "Code"}]}
+                         {"value": "smart", "name": "Smart"}]},
+            {"id": "mode", "name": "Mode", "category": "mode",
+             "type": "select", "currentValue": mode,
+             "options": [{"value": "ask", "name": "Ask"},
+                         {"value": "code", "name": "Code"}]}]
 
 
 def prompt(id, params):
@@ -189,21 +187,20 @@ def main():
             SESSION = params["sessionId"]
             update(sessionUpdate="user_message_chunk", content=text("old prompt"))
             update(sessionUpdate="agent_message_chunk", content=text("old answer"))
-            respond(id, {"modes": modes(), "configOptions": config_options()})
+            respond(id, {"configOptions": config_options()})
         elif method == "session/new":
             update(sessionUpdate="agent_message_chunk", content=text("Banner"))
             update(sessionUpdate="available_commands_update", availableCommands=[
                 {"name": "compact", "description": "Compact the context",
                  "input": {"hint": "focus"}},
                 {"name": "clear", "description": "Start over", "input": None}])
-            respond(id, {"sessionId": SESSION, "modes": modes(),
+            respond(id, {"sessionId": SESSION,
                          "configOptions": config_options()})
-        elif method == "session/set_mode":
-            mode = params["modeId"]
-            update(sessionUpdate="current_mode_update", currentModeId=mode)
-            respond(id, {})
         elif method == "session/set_config_option":
-            model = params["value"]
+            if params["configId"] == "mode":
+                mode = params["value"]
+            else:
+                model = params["value"]
             respond(id, {"configOptions": config_options()})
         elif method == "session/prompt":
             prompt(id, params)

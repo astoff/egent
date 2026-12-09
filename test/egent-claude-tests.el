@@ -177,11 +177,11 @@ command to put in front of that, as for `:wrapper'."
 
 (ert-deftest egent-claude-set-mode-option-title ()
   (-with-claude-session
-    (futur-blocking-wait-to-get-result (egent--session-set-mode -session "plan") 5)
+    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "plan"))) 5)
     (should (equal (egent--session-mode -session) "plan"))
     (should (string-match-p "mode: Plan" (-header-line)))
     (futur-blocking-wait-to-get-result
-     (egent--session-set-option -session "model" "haiku") 5)
+     (egent--session-set-options -session '(("model" . "haiku"))) 5)
     (should (equal (plist-get (egent--option -session "model") :value) "haiku"))
     (should (string-match-p "model: Haiku" (-header-line)))
     (should (string-match-p "model=haiku" (-stderr)))
@@ -198,13 +198,13 @@ command to put in front of that, as for `:wrapper'."
     ;; The thinking display is requested when the session starts.
     (should (string-match-p "thinking=summarized tokens=None" (-stderr)))
     ;; A model without auto mode takes the mode away, and leaves it.
-    (futur-blocking-wait-to-get-result (egent--session-set-mode -session "auto") 5)
+    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "auto"))) 5)
     (futur-blocking-wait-to-get-result
-     (egent--session-set-option -session "model" "legacy") 5)
+     (egent--session-set-options -session '(("model" . "legacy"))) 5)
     (should-not (assoc "auto" (egent--session-modes -session)))
     (-wait (lambda () (equal (egent--session-mode -session) "acceptEdits")))
     (futur-blocking-wait-to-get-result
-     (egent--session-set-option -session "model" "haiku") 5)
+     (egent--session-set-options -session '(("model" . "haiku"))) 5)
     (should (assoc "auto" (egent--session-modes -session)))))
 
 (ert-deftest egent-claude-allow-bypass ()

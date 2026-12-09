@@ -51,7 +51,7 @@ If ID is an existing item id, update that item."
     (let ((item (list :itemId (or id (format "item-%s" (length -t3-items)))
                       :position (length -t3-items)
                       :type type :status status :text text :title nil
-                      :textTruncated :json-false)))
+                      :textTruncated :false)))
       (setq -t3-items (append -t3-items (list item)))
       item)))
 
@@ -103,7 +103,7 @@ If ID is an existing item id, update that item."
       :items ,(vconcat (mapcar #'copy-sequence
                                (seq-filter (lambda (i) (> (plist-get i :position) after))
                                            -t3-items)))
-      :hasMore :json-false)))
+      :hasMore :false)))
 
 (defconst -t3-capabilities
   '(:inheritedProviderInstanceId "claudeAgent"
@@ -193,7 +193,7 @@ If ID is an existing item id, update that item."
 
 (ert-deftest egent-t3-prompt ()
   (-with-t3-session
-    (egent-set-mode "plan")
+    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "plan"))) 5)
     (-send "hello")
     (let ((launch (alist-get "t3_thread_launch" -t3-calls nil nil #'equal)))
       (should (equal (plist-get launch :message) "hello"))
@@ -218,7 +218,7 @@ If ID is an existing item id, update that item."
 
 (ert-deftest egent-t3-model ()
   (-with-t3-session
-    (egent-set-option "effort" "low")
+    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("effort" . "low"))) 5)
     (-wait (lambda () (equal (alist-get "effort"
                                         (egent-t3--session-model-options -session)
                                         nil nil #'equal)

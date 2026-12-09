@@ -928,7 +928,7 @@ If the current mode is no longer available, switch to the fallback."
       (egent--report-failure
        ;; The mode to switch to when the model changes to one without auto
        ;; mode, the closest one that still approves edits on its own.
-       session (egent--session-set-mode session "acceptEdits")
+       session (-set-mode session "acceptEdits")
        "Switching to another mode"))))
 
 (defun -model-option (session models)
@@ -962,16 +962,12 @@ If the current mode is no longer available, switch to the fallback."
   "Apply the initial :mode and :options of SESSION's provider configuration.
 Return a futur that completes when done."
   (let* ((config (cdr (egent--session-provider session)))
-         (mode (plist-get config :mode))
-         (futur (if (and mode (not (equal mode (egent--session-mode session))))
-                    (egent--session-set-mode session mode)
-                  (futur-done nil))))
-    (dolist (option (plist-get config :options))
-      (setq futur (futur-bind futur
-                              (lambda (_)
-                                (egent--session-set-option session (car option)
-                                                           (cdr option))))))
-    futur))
+         (mode (plist-get config :mode)))
+    (egent--session-set-options
+     session
+     (append (when (and mode (not (equal mode (egent--session-mode session))))
+               (list (cons "mode" mode)))
+             (plist-get config :options)))))
 
 (cl-defmethod egent--session-start ((session -session))
   (let ((resuming (and (egent--session-id session) t)))
@@ -1106,11 +1102,13 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
     (setf (-session-cancelling session) t)
     (egent--report-failure session (-control session "interrupt") "Interrupting")))
 
-(cl-defmethod egent--session-set-mode ((session -session) mode-id)
+(defun -set-mode (session mode-id)
+  "Switch SESSION to the permission mode MODE-ID.  Return a futur."
   (futur-let* ((_ <- (-control session "set_permission_mode" :mode mode-id)))
     (egent--update-info session :mode mode-id)))
 
-(cl-defmethod egent--session-set-option ((session -session) option-id value)
+(defun -set-option (session option-id value)
+  "Set the option OPTION-ID of SESSION to VALUE.  Return a futur."
   (pcase option-id
     ("model"
      (futur-let* ((_ <- (-control session "set_model" :model value)))
@@ -1120,6 +1118,43 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
           (list (plist-put (copy-sequence option) :value value))))
        (-refresh-modes session)))
     (_ (futur-failed (list 'error (format "Unknown option: %s" option-id))))))
+
+(cl-defmethod egent--session-get-options ((session -session))
+  (let ((model (egent--option session "model")))
+    `(("model" (name . "Model")
+       (description . "The model to use")
+       (value . ,(plist-get model :value))
+       (options
+        . ,(append
+            (mapcar (lambda (m)
+                      (let-alist m
+                        `(,.value (name . ,(or .displayName .value))
+                                  (description . ,.description))))
+                    (-session-models session))
+            ;; The current model might not be among the reported ones.
+            (unless (seq-find (lambda (m) (equal (alist-get 'value m)
+                                                 (plist-get model :value)))
+                              (-session-models session))
+              `((,(plist-get model :value)
+                 (name . ,(plist-get model :value))))))))
+      ("mode" (name . "Permission mode")
+       (description . "When Claude Code asks for permission")
+       (value . ,(egent--session-mode session))
+       (options
+        . ,(mapcar (pcase-lambda (`(,id ,name ,description))
+                     `(,id (name . ,name) (description . ,description)))
+                   (egent--session-modes session)))))))
+
+(cl-defmethod egent--session-set-options ((session -session) options)
+  (let ((futur (futur-done nil)))
+    (pcase-dolist (`(,id . ,value) options)
+      (setq futur
+            (futur-bind futur
+                        (lambda (_)
+                          (pcase id
+                            ("mode" (-set-mode session value))
+                            (_ (-set-option session id value)))))))
+    futur))
 
 (cl-defmethod egent--session-rename ((session -session) title)
   (futur-let* ((_ <- (-control session "rename_session" :title title)))

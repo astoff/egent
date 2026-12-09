@@ -42,6 +42,8 @@
   "A session with an ACP agent."
   (client nil :documentation "The acp.el client.")
   (capabilities nil :documentation "The agent's capabilities.")
+  (config-options nil :documentation "\
+The agent's config options, a list of alists as sent in `configOptions'.")
   (auth-status nil :documentation "\
 The params of the latest `auth/status_update' notification, as sent.")
   (tool-calls (make-hash-table :test #'equal) :documentation "\
@@ -111,40 +113,12 @@ LABEL identifies the session in the log.  Return a futur of the result."
 
 ;;; Session state
 
-(defun -parse-modes (modes)
-  "Convert the ACP MODES object to the format of `egent--session'."
-  (let-alist modes
-    (list :modes (mapcar (lambda (m)
-                           (let-alist m (list .id .name .description)))
-                         .availableModes)
-          :mode .currentModeId)))
-
-(defun -parse-options (options)
-  "Convert the list of ACP config OPTIONS to the format of `egent--session'."
-  (mapcar (lambda (o)
-            (let-alist o
-              (list :id .id :name .name :category .category :type .type
-                    :value .currentValue
-                    :choices (-option-choices .options))))
-          options))
-
-(defun -option-choices (options)
-  "Return the values of a config option as (VALUE . NAME) pairs.
-OPTIONS is a list of values, or of groups of values."
-  (mapcan (lambda (o)
-            (let-alist o
-              (if .group
-                  (-option-choices .options)
-                (list (cons .value (or .name .value))))))
-          options))
-
 (defun -update-session-state (session result)
-  "Update SESSION from RESULT, the response to a new or loaded session."
-  (let-alist result
-    (apply #'egent--update-info session
-           (append (when .modes (-parse-modes .modes))
-                   (when .configOptions
-                     (list :options (-parse-options .configOptions)))))))
+  "Update SESSION from RESULT, the response to a new or loaded session.
+The deprecated `modes' are ignored, since agents repeat them among the
+`configOptions'."
+  (when-let* ((options (alist-get 'configOptions result)))
+    (setf (-session-config-options session) (append options nil))))
 
 (defun -content-text (content)
   "Return the text of an ACP content block CONTENT."
@@ -246,10 +220,8 @@ Then show the tool call.  Return the tool call id."
                                            `(,.name (annotation . ,.input.hint)
                                                     (description . ,.description))))
                                        .availableCommands)))
-      ("current_mode_update"
-       (egent--update-info session :mode .currentModeId))
       ("config_option_update"
-       (egent--update-info session :options (-parse-options .configOptions)))
+       (setf (-session-config-options session) (append .configOptions nil)))
       ("usage_update"
        (egent--update-info session
                      :usage (list :used .used :size .size
@@ -387,15 +359,11 @@ PROVIDER is an element of `egent-providers', (NAME . PLIST)."
   "Apply the initial :mode and :options of SESSION's provider configuration.
 Return a futur that completes when done."
   (let* ((config (cdr (egent--session-provider session)))
-         (mode (plist-get config :mode))
-         (futur (if (and mode (not (equal mode (egent--session-mode session))))
-                    (egent--session-set-mode session mode)
-                  (futur-done nil))))
-    (dolist (option (plist-get config :options))
-      (setq futur (futur-bind futur
-                              (lambda (_)
-                                (egent--session-set-option session (car option) (cdr option))))))
-    futur))
+         (mode (plist-get config :mode)))
+    (egent--session-set-options
+     session
+     (append (when mode (list (cons "mode" mode)))
+             (plist-get config :options)))))
 
 ;; acp.el has no constructor for this request.
 (defun -set-title (session title)
@@ -519,30 +487,78 @@ futur of the response."
     (acp-send-notification :client (-session-client session)
                            :notification notification)))
 
-(cl-defmethod egent--session-set-mode ((session -session) mode-id)
-  (if (egent--session-modes session)
-      (futur-let* ((_ <- (-request session
-                                   (acp-make-session-set-mode-request
-                                    :session-id (egent--session-id session)
-                                    :mode-id mode-id))))
-        (egent--update-info session :mode mode-id))
-    ;; Some agents offer modes as a config option instead.
-    (let ((option (or (egent--option session "mode")
-                      (error "This agent has no modes"))))
-      (egent--session-set-option session (plist-get option :id) mode-id))))
-
 (cl-defmethod egent--session-rename ((session -session) title)
   (futur-let* ((_ <- (-set-title session title)))
     (egent--update-info session :title title)))
 
-(cl-defmethod egent--session-set-option ((session -session) option-id value)
-  (futur-let* ((result <- (-request session
-                                    (acp-make-session-set-config-option-request
-                                     :session-id (egent--session-id session)
-                                     :config-id option-id
-                                     :value value))))
-    (when-let* ((options (alist-get 'configOptions result)))
-      (egent--update-info session :options (-parse-options options)))))
+(defun -option-id (option)
+  "Return the id Egent uses for the config OPTION.
+Options in the categories mode, model and thought level get the
+special ids \"mode\", \"model\" and \"effort\"."
+  (pcase (alist-get 'category option)
+    ("mode" "mode")
+    ("model" "model")
+    ("thought_level" "effort")
+    (_ (alist-get 'id option))))
+
+(defun -find-option (session id)
+  "Return the config option of SESSION with Egent id or ACP id ID."
+  (seq-find (lambda (o) (member id (list (-option-id o) (alist-get 'id o))))
+            (-session-config-options session)))
+
+(defun -setting-value (option value)
+  "Return VALUE, a value id of the config OPTION, as the agent expects it."
+  (if (and (equal (alist-get 'type option) "boolean") (stringp value))
+      (if (equal value "true") t :false)
+    value))
+
+(cl-defmethod egent--session-get-options ((session -session))
+  (mapcar
+   (lambda (option)
+     (let-alist option
+       (let ((boolean (equal .type "boolean")))
+         `(,(-option-id option) (name . ,.name)
+                (description . ,.description)
+                (value . ,(if boolean
+                              (if (eq .currentValue :false) "false" "true")
+                            .currentValue))
+                (options
+                 . ,(if boolean
+                        '(("true" (name . "on"))
+                          ("false" (name . "off")))
+                      (-setting-choices .options)))))))
+   (-session-config-options session)))
+
+(defun -setting-choices (options)
+  "Return the values of a config option as in `egent--session-get-options'.
+OPTIONS is a list of values, or of groups of values."
+  (mapcan (lambda (o)
+            (let-alist o
+              (if .group
+                  (-setting-choices .options)
+                `((,.value (name . ,(or .name .value))
+                           (description . ,.description))))))
+          options))
+
+(cl-defmethod egent--session-set-options ((session -session) options)
+  (let ((futur (futur-done nil)))
+    (pcase-dolist (`(,id . ,value) options)
+      (setq futur
+            (futur-bind
+             futur
+             (lambda (_)
+               (let ((option (or (-find-option session id)
+                                 (error "Unknown option: %s" id))))
+                 (futur-let* ((result <- (-request
+                                          session
+                                          (acp-make-session-set-config-option-request
+                                           :session-id (egent--session-id session)
+                                           :config-id (alist-get 'id option)
+                                           :value (-setting-value option value)))))
+                   (when-let* ((options (alist-get 'configOptions result)))
+                     (setf (-session-config-options session)
+                           (append options nil)))))))))
+    futur))
 
 (cl-defmethod egent--session-close ((session -session))
   (when-let* ((client (-session-client session)))

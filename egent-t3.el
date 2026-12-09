@@ -216,13 +216,12 @@ from the main thread, which must own the network processes."
 
 (defun -json-parse (string)
   "Parse the JSON STRING, with objects as plists."
-  (json-parse-string string :object-type 'plist
-                     :null-object nil :false-object :json-false))
+  (json-parse-string string :object-type 'plist :null-object nil))
 
 (defun -json-encode (object)
   "Return OBJECT as JSON, in a unibyte string."
   (encode-coding-string
-   (json-serialize object :null-object nil :false-object :json-false)
+   (json-serialize object :null-object nil)
    'utf-8))
 
 (defun -http-json (method url &optional body)
@@ -577,10 +576,6 @@ MCP session, connect again and retry once, unless RETRIED."
   "Return VALUE, a parsed JSON array or nil, as a list."
   (append value nil))
 
-(defun -false-p (value)
-  "Return non-nil if VALUE is a parsed JSON false."
-  (memq value '(:json-false :false)))
-
 ;;; Config options
 
 (defun -providers (session)
@@ -611,7 +606,7 @@ MCP session, connect again and retry once, unless RETRIED."
 (defun -value-name (value)
   "Return a readable name for an option VALUE."
   (cond ((eq value t) "on")
-        ((-false-p value) "off")
+        ((eq value :false) "off")
         (t (format "%s" value))))
 
 (defun -config-options (session)
@@ -1137,17 +1132,76 @@ Return a futur."
                                      `(:runId ,run))))
                      "Cancelling")))
 
-(cl-defmethod egent--session-set-mode ((session -session) mode-id)
-  (if (egent--session-id session)
-      (futur-failed
-       (list 'error "The mode can't change after the first prompt"))
-    (egent--update-info session :mode mode-id)
-    (futur-done nil)))
+(defun -value-id (value)
+  "Return the value id, a string, for the model option VALUE."
+  (cond ((eq value t) "true")
+        ((eq value :false) "false")
+        (t (format "%s" value))))
 
-(cl-defmethod egent--session-set-option ((session -session) option-id value)
+(cl-defmethod egent--session-get-options ((session -session))
+  (let ((setting (lambda (id name value choices &optional description)
+                   `(,id (name . ,name) (description . ,description)
+                         (value . ,value) (options . ,choices))))
+        (started (egent--session-id session)))
+    (append
+     (when (cdr (-providers session))
+       (list (funcall setting "provider" "Provider" (-session-instance session)
+                      (mapcar (lambda (p)
+                                `(,(plist-get p :providerInstanceId)
+                                  (name . ,(or (plist-get p :displayName)
+                                               (plist-get p :providerInstanceId)))))
+                              (-providers session)))))
+     (list (funcall setting "model" "Model" (-session-model session)
+                    (mapcar (lambda (m)
+                              `(,(plist-get m :id)
+                                (name . ,(or (plist-get m :label) (plist-get m :id)))))
+                            (plist-get (-instance-spec session) :models))))
+     (mapcar (lambda (o)
+               (let ((id (plist-get o :id)))
+                 (funcall setting id (-option-name id)
+                          (-value-id (if-let* ((cell (assoc id (-session-model-options session))))
+                                         (cdr cell)
+                                       (or (plist-get o :default)
+                                           (seq-first (plist-get o :values)))))
+                          (mapcar (lambda (v) `(,(-value-id v) (name . ,(-value-name v))))
+                                  (-list (plist-get o :values))))))
+             (plist-get (-model-spec session) :options))
+     ;; These can't change once the thread exists.
+     (unless started
+       (list (funcall setting "runtimeMode" "Runtime mode"
+                      (or (-session-runtime-mode session) "default")
+                      (cons '("default" (name . "Server default"))
+                            (mapcan
+                             (lambda (m)
+                               (when (member (car m)
+                                             (or (-list (plist-get (-instance-spec session)
+                                                                   :runtimeModes))
+                                                 (mapcar #'car -runtime-modes)))
+                                 (list `(,(car m) (name . ,(cdr m))))))
+                             -runtime-modes)))
+             (funcall setting "mode" "Interaction mode"
+                      (or (egent--session-mode session) "default")
+                      (mapcar (pcase-lambda (`(,id ,name ,description))
+                                `(,id (name . ,name) (description . ,description)))
+                              -interaction-modes)))))))
+
+(cl-defmethod egent--session-set-options ((session -session) options)
   (condition-case err
-      (progn
-        (-apply-option session option-id value)
+      (let ((specs (plist-get (-model-spec session) :options)))
+        (pcase-dolist (`(,id . ,value) options)
+          (pcase id
+            ("mode" (when (egent--session-id session)
+                      (error "The mode can't change after the first prompt"))
+                    (egent--update-info session :mode value))
+            (_ (-apply-option
+                session id
+                ;; Model options have JSON values; recover them from the id.
+                (if-let* ((spec (seq-find (lambda (o) (equal (plist-get o :id) id))
+                                          specs)))
+                    (seq-find (lambda (v) (equal (-value-id v) value))
+                              (-list (plist-get spec :values))
+                              value)
+                  value)))))
         (futur-let* ((_ <- (-configure session)))
           (-update-options session)
           nil))

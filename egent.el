@@ -4,7 +4,7 @@
 
 ;; Author: Augusto Stoffel <arstoffel@gmail.com>
 ;; Keywords: tools, comm
-;; Package-Requires: ((emacs "31.1") (futur "2.1"))
+;; Package-Requires: ((emacs "31.1") (futur "2.1") (transient "0.12"))
 ;; Version: 0
 
 ;; This program is free software; you can redistribute it and/or modify
@@ -57,6 +57,7 @@
 (require 'project)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'transient)
 (require 'treesit)
 
 ;;; Customization
@@ -419,14 +420,6 @@ as value, a string such as \"end_turn\" or \"cancelled\".")
 The futur returned by `egent--session-send-message' should then complete with
 the stop reason \"cancelled\".")
 
-(cl-defgeneric -session-set-mode (session mode-id)
-  "Switch SESSION to the mode with MODE-ID.
-Return a futur that completes when the mode is set.")
-
-(cl-defgeneric -session-set-option (session option-id value)
-  "Set the config option of SESSION with OPTION-ID to VALUE.
-Return a futur that completes when the option is set.")
-
 (cl-defgeneric -session-rename (session title)
   "Set the title of SESSION to TITLE, a string.
 Return a futur that completes when the title is set.")
@@ -438,6 +431,31 @@ Return a futur that completes when the title is set.")
 (cl-defgeneric -session-live-p (session)
   "Return non-nil if SESSION can still take prompts."
   (not (eq (-session-status session) 'dead)))
+
+(cl-defgeneric -session-get-options (session)
+  "Return the configuration options supported by SESSION.
+
+The result is an alist whose entries are of the form
+  (OPTION-ID (name . NAME)
+             (description . DESCRIPTION)
+             (value . VALUE-ID)
+             (options OPTION ...))
+
+ID is an identifier, NAME and DESCRIPTION are for the UI, and VALUE-ID
+specifies the current value of that setting.  Those should all be
+strings.
+
+Each OPTION is a possible value for that setting, in the format
+  (VALUE-ID (name . NAME) (description . DESCRIPTION)).
+
+The following OPTION-IDs have a special meaning: \"mode\", \"model\",
+\"effort\".  Where applicable backends should map their internal names
+to those.")
+
+(cl-defgeneric -session-set-options (session options)
+  "Set configuration options for session SESSION.
+
+OPTIONS is a list whose elements are cons cells (OPTION-ID . VALUE-ID).")
 
 ;;; Blocks
 
@@ -1658,11 +1676,16 @@ names.  This is a member of `completion-at-point-functions'."
   (seq-find (lambda (o) (equal (plist-get o :category) category))
             (-session-options session)))
 
-(defun -option-value-name (option)
-  "Return the display name of the current value of OPTION."
-  (let ((value (plist-get option :value)))
-    (or (cdr (assoc value (plist-get option :choices)))
-        (format "%s" value))))
+(defun -setting-value-name (session id)
+  "Return the display name of the current value of setting ID of SESSION.
+Return nil if SESSION has no such setting."
+  (unless (eq (-session-status session) 'starting)
+    (when-let* ((setting (alist-get id (-session-get-options session)
+                                    nil nil #'equal)))
+      (let ((value (alist-get 'value setting)))
+        (or (alist-get 'name (alist-get value (alist-get 'options setting)
+                                        nil nil #'equal))
+            value)))))
 
 (defun -header-item (string)
   "Return STRING as an item of the header line, after a separator.
@@ -1675,12 +1698,10 @@ Return nil if STRING is nil."
     ((:propertize (:eval (symbol-name (car (-session-provider -session))))
                   face bold)
      (:eval (-header-item (-session-title -session)))
-     (:eval (when-let* ((mode (-session-mode -session)))
-              (-header-item
-               (concat "mode: " (or (cadr (assoc mode (-session-modes -session)))
-                                    mode)))))
-     (:eval (when-let* ((model (-option -session "model")))
-              (-header-item (concat "model: " (-option-value-name model)))))
+     (:eval (when-let* ((mode (-setting-value-name -session "mode")))
+              (-header-item (concat "mode: " mode))))
+     (:eval (when-let* ((model (-setting-value-name -session "model")))
+              (-header-item (concat "model: " model))))
      (:eval (let* ((usage (-session-usage -session))
                    (used (plist-get usage :used))
                    (size (plist-get usage :size)))
@@ -1711,7 +1732,7 @@ To be used as :filter property of a menu item."
   "@" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
   "C-c C-c" #'egent-cancel
   "C-c C-a" #'egent-answer
-  "C-c C-s" #'egent-set-option
+  "C-c C-s" #'egent-session-settings
   "C-c C-r" #'egent-rename-session
   "C-c C-d" #'egent-quit)
 
@@ -2091,56 +2112,162 @@ TEMPLATE is a function called with SESSION, or a string for
                               options)
                     :id))))))
 
-(defun egent-set-option (option value)
-  "Set the config OPTION of the current session to VALUE.
-OPTION is an option id, or the symbol `mode' to choose the mode.
-Interactively, ask for both."
+;;; Session settings
+
+(defclass -transient-setting (transient-cons-option)
+  ((format :initform " %k %d: %v")
+   (current :initarg :current :initform nil
+            :documentation "Value id of the current value of the setting.")
+   (help :initarg :help :initform nil
+         :documentation "Description of the setting, a string or nil.")
+   (choices :initarg :choices :initform nil
+            :documentation "\
+The possible values, as in the `options' entry of the result of
+`egent--session-get-options'."))
+  "Class for session settings.")
+
+(cl-defmethod transient-init-value ((obj -transient-setting))
+  (oset obj value (oref obj current)))
+
+(cl-defmethod transient-format ((obj -transient-setting))
+  "Add the help of the setting below it."
+  (concat (cl-call-next-method)
+          (when-let* ((text (oref obj help))
+                      ((not (string-empty-p text))))
+            (concat "\n   "
+                    (propertize (string-replace "\n" "\n   " text)
+                                'face 'font-lock-doc-face)))))
+
+(defun -setting-choice-name (obj value-id)
+  "Return the display name of VALUE-ID, a value of the setting OBJ."
+  (or (alist-get 'name (alist-get value-id (oref obj choices) nil nil #'equal))
+      value-id))
+
+(cl-defmethod transient-format-value ((obj -transient-setting))
+  (propertize (-setting-choice-name obj (oref obj value))
+              'face 'transient-value))
+
+(defclass -transient-setting-toggle (-transient-setting) ()
+  "Class for settings with few values, toggled in place.")
+
+(cl-defmethod transient-infix-read ((obj -transient-setting-toggle))
+  (let ((ids (mapcar #'car (oref obj choices))))
+    (or (cadr (member (oref obj value) ids)) (car ids))))
+
+(cl-defmethod transient-format-value ((obj -transient-setting-toggle))
+  (concat
+   (propertize "[" 'face 'transient-delimiter)
+   (mapconcat (lambda (choice)
+                (propertize (-setting-choice-name obj (car choice))
+                            'face (if (equal (car choice) (oref obj value))
+                                      'transient-value
+                                    'transient-inactive-value)))
+              (oref obj choices)
+              (propertize "|" 'face 'transient-delimiter))
+   (propertize "]" 'face 'transient-delimiter)))
+
+(defclass -transient-setting-menu (-transient-setting) ()
+  "Class for settings with many values, chosen by completion.")
+
+(cl-defmethod transient-infix-read ((obj -transient-setting-menu))
+  (let* ((choices (oref obj choices))
+         (names (mapcar (lambda (c) (cons (-setting-choice-name obj (car c))
+                                          (car c)))
+                        choices))
+         (table (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (display-sort-function . ,#'identity)
+                        (annotation-function
+                         . ,(lambda (name)
+                              (when-let* ((id (cdr (assoc name names)))
+                                          (desc (alist-get
+                                                 'description
+                                                 (cdr (assoc id choices))))
+                                          (_ (not (string-empty-p desc))))
+                                (concat #("  " 1 2 (display (space :align-to 40)))
+                                        desc)))))
+                    (complete-with-action action names string pred)))))
+    (cdr (assoc (completing-read (format "%s: " (oref obj description))
+                                 table nil t nil nil
+                                 (-setting-choice-name obj (oref obj value)))
+                names))))
+
+(defun -settings-children (_children)
+  "Return the suffixes of the settings menu, for the session in its scope."
+  (let (taken)
+    (mapcar
+     (pcase-lambda (`(,id . ,props))
+       (let-alist props
+         (transient-parse-suffix
+          '-settings-transient
+          (list (let ((key (or (cdr (assoc id '(("model" . ?m) ("mode" . ?p))))
+                               (seq-find (lambda (k) (not (member k `(?m ?p ,@taken))))
+                                         `(,(downcase (string-to-char .name))
+                  ?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9 ?0)))))
+                  (push key taken)
+                  (char-to-string key))
+                (or .name id)
+                :cons id
+                :class (if (length< .options 5)
+                           '-transient-setting-toggle
+                         '-transient-setting-menu)
+                :current .value
+                :help .description
+                :choices .options))))
+     (-session-get-options (transient-scope)))))
+
+(defun -settings-apply ()
+  "Apply the settings changed in the settings menu to the session."
+  (interactive)
+  (let* ((session (transient-scope))
+         (current (-session-get-options session))
+         (changes (seq-remove
+                   (pcase-lambda (`(,id . ,value))
+                     (equal value (alist-get 'value (alist-get id current nil nil #'equal))))
+                   (transient-args transient-current-command))))
+    (if (null changes)
+        (message "No settings changed")
+      (-report-failure
+       session
+       (futur-bind (-futur-call #'-session-set-options session changes)
+                   (lambda (_) (-refresh-session-menus session) nil))
+       "Setting the options"))))
+
+(transient-define-prefix -settings-transient ()
+  "Transient menu for `egent-session-settings'."
+  [:class transient-column
+   :description "Session settings\n"
+   :setup-children -settings-children]
+  [("RET" "Apply" -settings-apply)])
+(put '-settings-transient 'completion-predicate 'ignore)
+
+(defun egent-session-settings ()
+  "Show a menu to view and change the settings of the current session.
+Settings with few values are toggled in place; for the others, the
+value is read with completion.  Press RET to apply the changes."
+  (interactive nil egent-session-mode)
+  (let ((session (-current-session)))
+    (unless (-session-get-options session)
+      (user-error "This agent has no settings"))
+    (transient-setup '-settings-transient nil nil :scope session)))
+
+(defun egent-set-model (value)
+  "Set the model of the current session to VALUE, a model id."
   (interactive
-   (let* ((session (-current-session))
-          (options (append
-                    (when (-session-modes session) '(("Mode" . mode)))
-                    (mapcar (lambda (o) (cons (plist-get o :name) (plist-get o :id)))
-                            (-session-options session))))
-          (option (cdr (assoc (completing-read "Option: " options nil t) options)))
-          (choices (if (eq option 'mode)
-                       (mapcar (lambda (m) (cons (cadr m) (car m)))
-                               (-session-modes session))
-                     (let ((o (seq-find (lambda (o) (equal (plist-get o :id) option))
-                                        (-session-options session))))
-                       (if (equal (plist-get o :type) "boolean")
-                           '(("on" . t) ("off" . :false))
-                         (mapcar (lambda (c) (cons (cdr c) (car c)))
-                                 (plist-get o :choices)))))))
-     (list option
-           (cdr (assoc (completing-read "Value: " choices nil t) choices)))))
+   (let* ((setting (or (alist-get "model" (-session-get-options (-current-session))
+                                  nil nil #'equal)
+                       (user-error "This agent offers no choice of model")))
+          (choices (mapcar (lambda (c) (cons (alist-get 'name (cdr c)) (car c)))
+                           (alist-get 'options setting))))
+     (list (cdr (assoc (completing-read "Model: " choices nil t) choices)))))
   (let ((session (-current-session)))
     (-report-failure
      session
-     (futur-bind (if (eq option 'mode)
-                     (-futur-call #'-session-set-mode session value)
-                   (-futur-call #'-session-set-option session option value))
+     (futur-bind (-futur-call #'-session-set-options session
+                              (list (cons "model" value)))
                  (lambda (_) (-refresh-session-menus session) nil))
-     "Setting the option")))
-
-(defun egent-set-model (value)
-  "Set the model of the current session to VALUE."
-  (interactive
-   (let* ((option (or (-option (-current-session) "model")
-                      (user-error "This agent offers no choice of model")))
-          (choices (mapcar (lambda (c) (cons (cdr c) (car c)))
-                           (plist-get option :choices))))
-     (list (cdr (assoc (completing-read "Model: " choices nil t) choices)))))
-  (let ((session (-current-session)))
-    (egent-set-option (plist-get (-option session "model") :id) value)))
-
-(defun egent-set-mode (mode-id)
-  "Switch the current session to the mode with MODE-ID."
-  (interactive
-   (let ((modes (mapcar (lambda (m) (cons (cadr m) (car m)))
-                        (or (-session-modes (-current-session))
-                            (user-error "This agent has no modes")))))
-     (list (cdr (assoc (completing-read "Mode: " modes nil t) modes)))))
-  (egent-set-option 'mode mode-id))
+     "Setting the model")))
 
 (defun egent-quit ()
   "Terminate the current session, keeping its buffer."
