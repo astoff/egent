@@ -67,6 +67,7 @@
 (require 'json)
 (require 'seq)
 (require 'subr-x)
+(require 'text-property-search)
 
 (defgroup egent-claude nil
   "Egent backend for Claude Code."
@@ -140,6 +141,8 @@ Hash table of the ids of messages whose text was streamed.")
   (usage-tokens nil :documentation "Tokens in the context after the last request.")
   (context-window nil :documentation "Size of the context window of the model.")
   (models nil :documentation "The models Claude Code reported, as in its initialize response.")
+  (title-attempts 10 :documentation "\
+Number of attempts left to generate a title, or -1 while one is running.")
   (cancelling nil :documentation "Non-nil if the current turn is being interrupted.")
   (turn-futur nil :documentation "Futur to deliver the result of the current turn to."))
 
@@ -511,6 +514,51 @@ These carry the results of tool calls."
 
 ;;; Turns
 
+(defun -generate-title (session)
+  "Ask Claude Code for a title for SESSION, unless it has one.
+Claude Code stores the title in the saved session.  It doesn't always
+generate one by itself, and may fail to, so we try again after every turn
+as long as there is no title, up to the number of attempts in the slot
+`title-attempts'.  Claude Code titles the text it is given as the
+description, so we pass it the latest prompts."
+  (when (and (not (egent--session-title session))
+             (plusp (-session-title-attempts session)))
+    (futur-let*
+        ((prompts (egent--with-session-buffer session
+                    ;; Collect up to 10 previous prompts, truncated to
+                    ;; up to 500 characters.
+                    (save-excursion
+                      (let* ((proc (get-buffer-process (current-buffer)))
+                             (pmark (process-mark proc))
+                             (prompts nil))
+                        (goto-char pmark)
+                        (while-let (((length< prompts 10))
+                                    (match (text-property-search-backward
+                                            'egent-prompt t t)))
+                          ;; The prompt at the end is the one being typed.
+                          (unless (>= (prop-match-end match) pmark)
+                            (let* ((start (prop-match-end match))
+                                   (end (next-single-property-change
+                                         start 'field nil pmark))
+                                   (text (string-trim
+                                          (buffer-substring-no-properties
+                                           start (min end (+ start 500))))))
+                              (unless (string-empty-p text)
+                                (push text prompts)))))
+                        prompts))))
+         (left (prog1 (1- (-session-title-attempts session))
+                 (setf (-session-title-attempts session) -1)))
+         (response <- (-control session "generate_session_title"
+                                :description (string-join prompts "\n\n")
+                                :persist t)))
+      :on-error (lambda (err)
+                  (setf (-session-title-attempts session) left)
+                  (egent--log-error "Generating the title failed: %s"
+                    (error-message-string err)))
+      (setf (-session-title-attempts session) left)
+      (when-let* ((title (alist-get 'title response)))
+        (egent--update-title session title)))))
+
 (defun -finish-turn (session frame)
   "Complete the current turn of SESSION as FRAME, a result message, says."
   (let-alist frame
@@ -532,7 +580,8 @@ These carry the results of tool calls."
           (_ (futur-deliver-failure
               futur (list 'error (if .errors
                                      (mapconcat #'identity .errors "; ")
-                                   (format "%s" .subtype))))))))))
+                                   (format "%s" .subtype)))))))
+      (-generate-title session))))
 
 ;;; Permissions
 

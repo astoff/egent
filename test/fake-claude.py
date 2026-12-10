@@ -15,6 +15,7 @@ The behavior of a turn depends on the first word of the prompt:
 import json
 import sys
 
+TITLE_CALLS = []
 SESSION = "fake-claude-session"
 if "--resume" in sys.argv:
     SESSION = sys.argv[sys.argv.index("--resume") + 1]
@@ -144,6 +145,13 @@ def handle_control(msg):
         send({"type": "system", "subtype": "session_title_changed",
               "title": req["title"], "session_id": SESSION})
         control_ok(rid)
+    elif sub == "generate_session_title":
+        sys.stderr.write("title-persist=%s description=%s\n"
+                         % (req.get("persist"), req.get("description")))
+        # The first attempt fails, like Claude Code does at times.
+        TITLE_CALLS.append(1)
+        control_ok(rid, {"title": None if len(TITLE_CALLS) == 1
+                         else "Generated title"})
     elif sub == "interrupt":
         control_ok(rid, {"still_queued": []})
         return "interrupt"

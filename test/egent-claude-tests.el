@@ -90,6 +90,23 @@ command to put in front of that, as for `:wrapper'."
     (should (equal (egent--session-token-cost -session) '(0.25 . "USD")))
     (should (string-match-p "cost: 0.25 USD" (-header-line)))))
 
+(ert-deftest egent-claude-generate-title ()
+  "Claude Code is asked to title the latest prompts, until it succeeds."
+  (-with-claude-session
+    (should-not (egent--session-title -session))
+    ;; The first attempt, after this prompt, fails.
+    (-send (make-string 600 ?x))
+    (-wait (lambda () (eql 9 (egent-claude--session-title-attempts -session))))
+    (should-not (egent--session-title -session))
+    (-send "second prompt")
+    (-wait (lambda () (egent--session-title -session)))
+    (should (equal (egent--session-title -session) "Generated title"))
+    (should (string-match-p "title-persist=True" (-stderr)))
+    ;; Each prompt is cut to 500 characters.
+    (should (string-match-p "description=x\\{500\\}$" (-stderr)))
+    (should (string-match-p "stderr [^\n]*: second prompt" (-stderr)))
+    (should (string-match-p "Generated title" (-header-line)))))
+
 (ert-deftest egent-claude-permission-allow ()
   (-with-claude-session
     (-send "tool" t)
