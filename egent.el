@@ -2049,9 +2049,8 @@ TEMPLATE is a function called with SESSION, or a string for
 
 ;;; Session settings
 
-(defclass -transient-setting (transient-cons-option)
-  ((format :initform " %k %d: %v")
-   (current :initarg :current :initform nil
+(defclass -transient-setting (transient-suffix)
+  ((current :initarg :current :initform nil
             :documentation "Value id of the current value of the setting.")
    (help :initarg :help :initform nil
          :documentation "Description of the setting, a string or nil.")
@@ -2059,19 +2058,18 @@ TEMPLATE is a function called with SESSION, or a string for
             :documentation "\
 The possible values, as in the `options' entry of the result of
 `egent--session-get-options'."))
-  "Class for session settings.")
-
-(cl-defmethod transient-init-value ((obj -transient-setting))
-  (oset obj value (oref obj current)))
+  "Transient class for Egent session settings.")
 
 (cl-defmethod transient-format ((obj -transient-setting))
-  "Add the help of the setting below it."
-  (concat (cl-call-next-method)
-          (when-let* ((text (oref obj help))
-                      ((not (string-empty-p text))))
-            (concat "\n   "
-                    (propertize (string-replace "\n" "\n   " text)
-                                'face 'font-lock-doc-face)))))
+  "Show the key, the name and the value of the setting, then its help."
+  (let ((help (unless (length= (oref obj help) 0)
+                (propertize (string-replace "\n" "\n   " (oref obj help))
+                            'face 'font-lock-doc-face))))
+    (concat " " (transient-format-key obj)
+            " " (transient-format-description obj)
+            ": " (transient-format-value obj)
+            (when help "\n  ")
+            help)))
 
 (defun -setting-choice-name (obj value-id)
   "Return the display name of VALUE-ID, a value of the setting OBJ."
@@ -2079,22 +2077,22 @@ The possible values, as in the `options' entry of the result of
       value-id))
 
 (cl-defmethod transient-format-value ((obj -transient-setting))
-  (propertize (-setting-choice-name obj (oref obj value))
+  (propertize (-setting-choice-name obj (oref obj current))
               'face 'transient-value))
 
 (defclass -transient-setting-toggle (-transient-setting) ()
-  "Class for settings with few values, toggled in place.")
+  "Class for settings with two values, which the suffix switches.")
 
 (cl-defmethod transient-infix-read ((obj -transient-setting-toggle))
   (let ((ids (mapcar #'car (oref obj choices))))
-    (or (cadr (member (oref obj value) ids)) (car ids))))
+    (or (cadr (member (oref obj current) ids)) (car ids))))
 
 (cl-defmethod transient-format-value ((obj -transient-setting-toggle))
   (concat
    (propertize "[" 'face 'transient-delimiter)
    (mapconcat (lambda (choice)
                 (propertize (-setting-choice-name obj (car choice))
-                            'face (if (equal (car choice) (oref obj value))
+                            'face (if (equal (car choice) (oref obj current))
                                       'transient-value
                                     'transient-inactive-value)))
               (oref obj choices)
@@ -2102,7 +2100,7 @@ The possible values, as in the `options' entry of the result of
    (propertize "]" 'face 'transient-delimiter)))
 
 (defclass -transient-setting-menu (-transient-setting) ()
-  "Class for settings with many values, chosen by completion.")
+  "Class for settings with other numbers of values, chosen by completion.")
 
 (cl-defmethod transient-infix-read ((obj -transient-setting-menu))
   (let* ((choices (oref obj choices))
@@ -2125,63 +2123,63 @@ The possible values, as in the `options' entry of the result of
                     (complete-with-action action names string pred)))))
     (cdr (assoc (completing-read (format "%s: " (oref obj description))
                                  table nil t nil nil
-                                 (-setting-choice-name obj (oref obj value)))
+                                 (-setting-choice-name obj (oref obj current)))
                 names))))
 
 (defun -settings-children (_children)
   "Return the suffixes of the settings menu, for the session in its scope."
-  (let (taken)
+  (let ((session (transient-scope))
+        (taken '(?m ?p)))
     (mapcar
      (pcase-lambda (`(,id . ,props))
        (let-alist props
-         (transient-parse-suffix
-          '-settings-transient
-          (list (let ((key (or (cdr (assoc id '(("model" . ?m) ("mode" . ?p))))
-                               (seq-find (lambda (k) (not (member k `(?m ?p ,@taken))))
-                                         `(,(downcase (string-to-char .name))
-                  ?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9 ?0)))))
-                  (push key taken)
-                  (char-to-string key))
-                (or .name id)
-                :cons id
-                :class (if (length< .options 5)
-                           '-transient-setting-toggle
-                         '-transient-setting-menu)
-                :current .value
-                :help .description
-                :choices .options))))
-     (-session-get-options (transient-scope)))))
-
-(defun -settings-apply ()
-  "Apply the settings changed in the settings menu to the session."
-  (interactive)
-  (let* ((session (transient-scope))
-         (current (-session-get-options session))
-         (changes (seq-remove
-                   (pcase-lambda (`(,id . ,value))
-                     (equal value (alist-get 'value (alist-get id current nil nil #'equal))))
-                   (transient-args transient-current-command))))
-    (if (null changes)
-        (message "No settings changed")
-      (futur-let* ((_ <- (condition-case err
-                             (-session-set-options session changes)
-                           (t (futur-failed err)))))
-        :on-error (lambda (err)
-                    (-report-failure session "Setting the options" err))
-        (-refresh-session-menus session)))))
+         (let ((key (or (cdr (assoc id '(("model" . ?m) ("mode" . ?p))))
+                        (car (any (lambda (k) (not (member k taken)))
+                                  `(,(downcase (string-to-char .name))
+                                    ?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9 ?0))))))
+           (push key taken)
+           (transient-parse-suffix
+            #'-settings-transient
+            (list
+             (char-to-string key)
+             (or .name id)
+             (lambda ()
+               (interactive)
+               (futur-let*
+                   ((obj (transient-suffix-object))
+                    (value (transient-infix-read obj))
+                    (name (oref obj description))
+                    (_ <- (condition-case err
+                              (-session-set-options session (list (cons id value)))
+                            (t (futur-failed err)))))
+                 :on-error (lambda (err)
+                             (-report-failure session "Setting the option" err))
+                 (-refresh-session-menus session)
+                 (message "%s set to `%s'" name (-setting-choice-name obj value))
+                 nil))
+             :class (if (length= .options 2)
+                        '-transient-setting-toggle
+                      '-transient-setting-menu)
+             :current .value
+             :help .description
+             :choices .options)))))
+     (-session-get-options session))))
 
 (transient-define-prefix -settings-transient ()
   "Transient menu for `egent-session-settings'."
   [:class transient-column
-   :description "Session settings\n"
-   :setup-children -settings-children]
-  [("RET" "Apply" -settings-apply)])
+   :description (lambda ()
+                  (format "Session settings: %s\n"
+                          (or (-session-title (transient-scope))
+                              "(untitled)")))
+   :setup-children -settings-children])
 (put '-settings-transient 'completion-predicate 'ignore)
 
 (defun egent-session-settings ()
   "Show a menu to view and change the settings of the current session.
-Settings with few values are toggled in place; for the others, the
-value is read with completion.  Press RET to apply the changes."
+Choosing a setting sets it and quits the menu.  A setting with two
+values is switched to the other one; for the others, the value is read
+with completion."
   (interactive nil egent-session-mode)
   (let ((session (-current-session)))
     (unless (-session-get-options session)

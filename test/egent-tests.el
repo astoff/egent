@@ -1402,5 +1402,35 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
 ;; End:
 
 (provide 'egent-tests)
-;;; egent-tests.el ends here
 
+(ert-deftest egent-session-settings-menu ()
+  (-with-session
+    (let* ((model (lambda ()
+                    (alist-get 'value
+                               (alist-get "model"
+                                          (egent--session-get-options -session)
+                                          nil nil #'equal))))
+           (children (cl-letf (((symbol-function 'transient-scope)
+                                (lambda (&rest _) -session)))
+                       (egent--settings-children nil)))
+           (spec (seq-find (lambda (c) (equal (plist-get (cdr c) :key) "m"))
+                           children))
+           (obj (apply #'make-instance spec))
+           (before (funcall model))
+           messages)
+      (should (equal (sort (mapcar (lambda (c) (plist-get (cdr c) :key))
+                                   children))
+                     '("m" "p")))
+      (should (eq (car spec) 'egent--transient-setting-toggle))
+      (should (equal (oref obj current) before))
+      (cl-letf (((symbol-function 'transient-scope) (lambda (&rest _) -session))
+                ((symbol-function 'transient-suffix-object) (lambda () obj))
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages))))
+        (call-interactively (plist-get (cdr spec) :command))
+        (-wait (lambda () messages)))
+      (should (string-match-p "\\`Model set to `.*'\\'" (car messages)))
+      (should-not (equal (funcall model) before)))))
+
+;;; egent-tests.el ends here
