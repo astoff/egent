@@ -64,9 +64,6 @@
 ;;; Code:
 
 (require 'egent)
-(require 'json)
-(require 'seq)
-(require 'subr-x)
 (require 'text-property-search)
 
 (defgroup egent-claude nil
@@ -1120,11 +1117,11 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
           (mapcar (lambda (info)
                     (let-alist info
                       (when .cwd
-                        (list :id .session_id
-                              :title .summary
-                              :directory .cwd
-                              :updated (format-time-string
-                                        "%FT%T%z" (/ .last_modified 1000.0))))))
+                        `((id . ,.session_id)
+                          (title . ,.summary)
+                          (directory . ,.cwd)
+                          (updated . ,(format-time-string
+                                       "%FT%T%z" (/ .last_modified 1000.0)))))))
                   sessions))))
 
 ;;; Backend protocol

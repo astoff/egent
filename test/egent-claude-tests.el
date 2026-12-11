@@ -327,9 +327,9 @@ command to put in front of that, as for `:wrapper'."
           (let ((egent-providers `((fake :backend claude ,@(-fake-properties dir)))))
             (let ((sessions (futur-blocking-wait-to-get-result
                              (egent--provider-sessions 'fake cwd) 10)))
-              (should (equal (mapcar (lambda (s) (plist-get s :id)) sessions)
+              (should (equal (mapcar (lambda (s) (alist-get 'id s)) sessions)
                              (list -saved-id)))
-              (should (equal (plist-get (car sessions) :title) "Chosen title")))
+              (should (equal (alist-get 'title (car sessions)) "Chosen title")))
             (should (= 2 (length (futur-blocking-wait-to-get-result
                                   (egent--provider-sessions 'fake nil) 10))))
             (let* ((buffer (egent--new-session 'fake cwd -saved-id))
@@ -360,7 +360,7 @@ command to put in front of that, as for `:wrapper'."
                          ,@(-fake-properties
                             dir `("sh" "-c" "echo \"$1\" >> \"$0\"; exec \"$@\""
                                   ,log))))))
-            (should (equal (mapcar (lambda (s) (plist-get s :id))
+            (should (equal (mapcar (lambda (s) (alist-get 'id s))
                                    (futur-blocking-wait-to-get-result
                                     (egent--provider-sessions 'fake cwd) 10))
                            (list -saved-id)))

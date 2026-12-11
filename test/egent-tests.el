@@ -667,17 +667,17 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
   (let ((egent-providers '((fake :backend acp :command ("true")))))
     (with-temp-buffer
       (egent-session-menu-mode)
-      (setq egent--saved-sessions '((fake (:id "a")) (gone (:id "x"))))
+      (setq egent--saved-sessions '((fake ((id . "a"))) (gone ((id . "x")))))
       ;; Listing never finishes, so nothing changes behind our back.
       (cl-letf (((symbol-function 'egent--provider-sessions)
                  (lambda (&rest _) (futur-new #'ignore))))
         (egent--list-saved-sessions))
       ;; Providers that are no longer configured are dropped.
-      (should (equal egent--saved-sessions '((fake (:id "a")))))
+      (should (equal egent--saved-sessions '((fake ((id . "a"))))))
       (egent--update-saved-sessions (current-buffer) 'fake nil t)
-      (should (equal egent--saved-sessions '((fake (:id "a")))))
-      (egent--update-saved-sessions (current-buffer) 'fake '((:id "b")))
-      (should (equal egent--saved-sessions '((fake (:id "b")))))
+      (should (equal egent--saved-sessions '((fake ((id . "a"))))))
+      (egent--update-saved-sessions (current-buffer) 'fake '(((id . "b"))))
+      (should (equal egent--saved-sessions '((fake ((id . "b"))))))
       (egent--update-saved-sessions (current-buffer) 'fake nil)
       (should-not egent--saved-sessions))))
 
@@ -1373,10 +1373,11 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
 
 (ert-deftest egent-saved-session-table ()
   (let* ((table (egent--saved-session-table
-                 'fake '((:id "a" :title "First" :directory "/tmp/x/"
-                    :updated "2026-01-02T03:04:05Z")
-                   (:id "b")
-                   (:id "c" :title "Newer" :updated "2026-02-01T00:00:00Z"))))
+                 'fake '(((id . "a") (title . "First") (directory . "/tmp/x/")
+                    (updated . "2026-01-02T03:04:05Z"))
+                   ((id . "b"))
+                   ((id . "c") (title . "Newer")
+                    (updated . "2026-02-01T00:00:00Z")))))
          (metadata (completion-metadata "" table nil))
          (annotate (completion-metadata-get metadata 'annotation-function))
          (annotation (funcall annotate "First")))

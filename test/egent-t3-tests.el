@@ -44,14 +44,14 @@
 (defun -t3-item (type status text &optional id)
   "Add or update an item of TYPE with STATUS and TEXT and return it.
 If ID is an existing item id, update that item."
-  (if-let* ((item (and id (seq-find (lambda (i) (equal (plist-get i :itemId) id))
+  (if-let* ((item (and id (seq-find (lambda (i) (equal (alist-get 'itemId i) id))
                                     -t3-items))))
-      (progn (plist-put item :status status)
-             (plist-put item :text text))
-    (let ((item (list :itemId (or id (format "item-%s" (length -t3-items)))
-                      :position (length -t3-items)
-                      :type type :status status :text text :title nil
-                      :textTruncated :false)))
+      (progn (setf (alist-get 'status item) status)
+             (setf (alist-get 'text item) text))
+    (let ((item `((itemId . ,(or id (format "item-%s" (length -t3-items))))
+                  (position . ,(length -t3-items))
+                  (type . ,type) (status . ,status) (text . ,text)
+                  (title) (textTruncated . :false))))
       (setq -t3-items (append -t3-items (list item)))
       item)))
 
@@ -94,28 +94,28 @@ If ID is an existing item id, update that item."
   "Answer a `t3_thread_read' call with ARGS."
   (when-let* ((step (pop -t3-script)))
     (funcall step))
-  (let ((after (plist-get args :afterPosition)))
-    `(:thread (:threadId "thread-1" :title "Fake thread"
-               :status ,(if (equal (cdar -t3-runs) "running") "running" "idle")
-               :latestRunId ,(caar -t3-runs))
-      :recentRuns ,(vconcat (mapcar (lambda (r) (list :runId (car r) :status (cdr r)))
-                                    -t3-runs))
-      :items ,(vconcat (mapcar #'copy-sequence
-                               (seq-filter (lambda (i) (> (plist-get i :position) after))
-                                           -t3-items)))
-      :hasMore :false)))
+  (let ((after (alist-get 'afterPosition args)))
+    `((thread . ((threadId . "thread-1") (title . "Fake thread")
+                 (status . ,(if (equal (cdar -t3-runs) "running") "running" "idle"))
+                 (latestRunId . ,(caar -t3-runs))))
+      (recentRuns . ,(vconcat (mapcar (lambda (r) `((runId . ,(car r)) (status . ,(cdr r))))
+                                      -t3-runs)))
+      (items . ,(vconcat (mapcar #'copy-alist
+                                 (seq-filter (lambda (i) (> (alist-get 'position i) after))
+                                             -t3-items))))
+      (hasMore . :false))))
 
 (defconst -t3-capabilities
-  '(:inheritedProviderInstanceId "claudeAgent"
-    :inheritedModel "claude-opus-5-5"
-    :providers [(:providerInstanceId "claudeAgent" :displayName "Claude"
-                 :models [(:id "claude-opus-5-5" :label "Opus"
-                           :options [(:id "effort" :values ["low" "high"]
-                                      :default "high")])
-                          (:id "claude-haiku-5-5" :label "Haiku")]
-                 :constraints [])
-                (:providerInstanceId "off" :models [(:id "x")]
-                 :constraints ["Disabled"])])
+  '((inheritedProviderInstanceId . "claudeAgent")
+    (inheritedModel . "claude-opus-5-5")
+    (providers . [((providerInstanceId . "claudeAgent") (displayName . "Claude")
+                   (models . [((id . "claude-opus-5-5") (label . "Opus")
+                               (options . [((id . "effort") (values . ["low" "high"])
+                                            (default . "high"))]))
+                              ((id . "claude-haiku-5-5") (label . "Haiku"))])
+                   (constraints . []))
+                  ((providerInstanceId . "off") (models . [((id . "x"))])
+                   (constraints . ["Disabled"]))]))
   "Capabilities of the fake server.")
 
 (defun -t3-fake-call (name args)
@@ -124,33 +124,33 @@ If ID is an existing item id, update that item."
   (pcase name
     ("orchestrator_capabilities" -t3-capabilities)
     ("t3_thread_list"
-     '(:threads [(:threadId "thread-old" :projectId "project-1"
-                  :title "Old thread" :updatedAt "2026-11-27T10:00:00Z")]))
+     '((threads . [((threadId . "thread-old") (projectId . "project-1")
+                    (title . "Old thread") (updatedAt . "2026-11-27T10:00:00Z"))])))
     ("t3_project_list"
-     `(:projects [(:id "project-1" :title "tmp"
-                   :workspaceRoot ,(directory-file-name temporary-file-directory))]))
+     `((projects . [((id . "project-1") (title . "tmp")
+                     (workspaceRoot . ,(directory-file-name temporary-file-directory)))])))
     ("t3_thread_launch"
-     (list :threadId "thread-1" :runId (-t3-start-run (plist-get args :message))))
+     `((threadId . "thread-1") (runId . ,(-t3-start-run (alist-get 'message args)))))
     ("t3_thread_send"
-     (list :runId (-t3-start-run (plist-get args :message))))
+     `((runId . ,(-t3-start-run (alist-get 'message args)))))
     ("t3_thread_read" (-t3-read args))
-    ("t3_thread_wait" '(:status "running"))
+    ("t3_thread_wait" '((status . "running")))
     ("t3_thread_interrupt"
      (-t3-set-run-status "interrupted")
-     '(:status "interrupted"))
-    ("t3_thread_configure" '(:ok t))
+     '((status . "interrupted")))
+    ("t3_thread_configure" '((ok . t)))
     ("t3_pending_request"
-     (pcase (plist-get args :action)
-       ("list" '(:requestIds ["request-1"]))
-       ("read" '(:questions [(:id "q1" :header "Color" :question "Which?"
-                              :options [(:label "Red") (:label "Blue")])]))
+     (pcase (alist-get 'action args)
+       ("list" '((requestIds . ["request-1"])))
+       ("read" '((questions . [((id . "q1") (header . "Color") (question . "Which?")
+                                (options . [((label . "Red")) ((label . "Blue"))]))])))
        ("respond"
-        (setq -t3-answers (plist-get args :answers))
+        (setq -t3-answers (alist-get 'answers args))
         (-t3-item "user_input_request" "completed" "[]" "question")
         (-t3-item "assistant_message" "completed"
                   (concat "You chose " (gethash "q1" -t3-answers)))
         (-t3-set-run-status "completed")
-        '(:ok t))))
+        '((ok . t)))))
     (_ (error "T3: Unknown tool %s" name))))
 
 (defmacro -with-t3-session (&rest body)
@@ -196,9 +196,9 @@ If ID is an existing item id, update that item."
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "plan"))) 5)
     (-send "hello")
     (let ((launch (alist-get "t3_thread_launch" -t3-calls nil nil #'equal)))
-      (should (equal (plist-get launch :message) "hello"))
-      (should (equal (plist-get launch :interactionMode) "plan"))
-      (should (equal (plist-get (plist-get launch :modelSelection) :model)
+      (should (equal (alist-get 'message launch) "hello"))
+      (should (equal (alist-get 'interactionMode launch) "plan"))
+      (should (equal (alist-get 'model (alist-get 'modelSelection launch))
                      "claude-opus-5-5")))
     (let ((text (-visible-text)))
       ;; The prompt is shown once.
@@ -211,8 +211,8 @@ If ID is an existing item id, update that item."
     (should-not (assoc "mode" (egent--session-get-options -session)))
     ;; A second prompt goes to the same thread.
     (-send "again")
-    (should (equal (plist-get (alist-get "t3_thread_send" -t3-calls nil nil #'equal)
-                              :threadId)
+    (should (equal (alist-get 'threadId
+                              (alist-get "t3_thread_send" -t3-calls nil nil #'equal))
                    "thread-1"))
     (should (= 2 (how-many "^Hello \\*world\\*$" (point-min) (point-max))))))
 
@@ -228,10 +228,10 @@ If ID is an existing item id, update that item."
     ;; Haiku has no effort option.
     (should-not (egent-t3--session-model-options -session))
     (-send "hello")
-    (should (equal (plist-get (plist-get (alist-get "t3_thread_launch" -t3-calls
-                                                    nil nil #'equal)
-                                         :modelSelection)
-                              :model)
+    (should (equal (alist-get 'model
+                              (alist-get 'modelSelection
+                                         (alist-get "t3_thread_launch" -t3-calls
+                                                    nil nil #'equal)))
                    "claude-haiku-5-5"))
     ;; Now the thread exists and is configured on the server.
     (egent-set-model "claude-opus-5-5")
@@ -266,8 +266,8 @@ If ID is an existing item id, update that item."
     (should (equal (egent--session-id -session) "thread-1"))
     (let ((saved (futur-blocking-wait-to-get-result
                    (egent--provider-sessions 't3 temporary-file-directory))))
-      (should (equal (plist-get (car saved) :title) "Old thread"))
-      (should (equal (plist-get (car saved) :directory)
+      (should (equal (alist-get 'title (car saved)) "Old thread"))
+      (should (equal (alist-get 'directory (car saved))
                      (directory-file-name temporary-file-directory))))
     ;; The directory of a thread is the root of its project: threads are
     ;; listed for a directory only if their project is inside it.
@@ -276,12 +276,12 @@ If ID is an existing item id, update that item."
                      (cons (length (futur-blocking-wait-to-get-result
                                     (egent--provider-sessions 't3 directory)))
                            (alist-get "t3_thread_list" -t3-calls nil nil #'equal)))))
-      (should (equal (funcall list-in "/") '(1 :projectId "project-1" :cursor 0 :limit 100)))
+      (should (equal (funcall list-in "/") '(1 (projectId . "project-1") (cursor . 0) (limit . 100))))
       (should (equal (funcall list-in temporary-file-directory)
-                     '(1 :projectId "project-1" :cursor 0 :limit 100)))
+                     '(1 (projectId . "project-1") (cursor . 0) (limit . 100))))
       (should (equal (funcall list-in (expand-file-name "sub/" temporary-file-directory))
                      '(0)))
-      (should (equal (funcall list-in nil) '(1 :allProjects t :cursor 0 :limit 100))))
+      (should (equal (funcall list-in nil) '(1 (allProjects . t) (cursor . 0) (limit . 100)))))
     (let ((buffer (egent--new-session 't3 temporary-file-directory
                                         "thread-1" "Resumed")))
       (unwind-protect

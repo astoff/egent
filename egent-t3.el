@@ -49,7 +49,6 @@
 
 (require 'egent)
 (require 'url)
-(require 'url-http)
 
 (defgroup egent-t3 nil
   "Egent backend for T3 Code."
@@ -217,8 +216,10 @@ from the main thread, which must own the network processes."
      nil)))
 
 (defun -json-parse (string)
-  "Parse the JSON STRING, with objects as plists."
-  (json-parse-string string :object-type 'plist :null-object nil))
+  "Parse the JSON STRING, with objects as alists and false as :false."
+  (json-parse-string string
+                     :object-type 'alist
+                     :null-object nil))
 
 (defun -json-encode (object)
   "Return OBJECT as JSON, in a unibyte string."
@@ -230,9 +231,9 @@ from the main thread, which must own the network processes."
   "Make an HTTP request with METHOD to URL and return a futur of its JSON.
 BODY, if non-nil, is sent as JSON."
   (futur-let* ((response <- (-http method url
-                                      (when body
-                                        '(("Content-Type" . "application/json")))
-                                      (when body (-json-encode body)))))
+                                   (when body
+                                     '(("Content-Type" . "application/json")))
+                                   (when body (-json-encode body)))))
     (pcase-let ((`(,status ,_ ,text) response))
       (unless (<= 200 status 299)
         (error "%s %s failed with HTTP status %s: %s"
@@ -259,7 +260,7 @@ BODY, if non-nil, is sent as JSON."
 
 (defun -oauth-client ()
   "Return a futur of the OAuth client for `egent-t3-url'.
-This is the server's authorization metadata plus a `:client-id'.  The
+This is the server's authorization metadata plus a `client-id'.  The
 client is discovered as in RFC 9728 and registered as in RFC 7591, if
 not done before."
   (futur-let* ((metadata
@@ -270,8 +271,7 @@ not done before."
                                          "GET" (-well-known-url
                                                 egent-t3-url
                                                 "oauth-protected-resource")))
-                                    (issuer (seq-first (plist-get resource
-                                                                  :authorization_servers)))
+                                    (issuer (seq-first (alist-get 'authorization_servers resource)))
                                     (metadata
                                      <- (-http-json
                                          "GET" (-well-known-url
@@ -283,15 +283,15 @@ not done before."
                          (futur-done id))
                        (futur-let* ((client
                                      <- (-http-json
-                                         "POST" (plist-get metadata :registration_endpoint)
-                                         '(:client_name "Emacs"
-                                           :redirect_uris ["http://127.0.0.1/"]
-                                           :grant_types ["authorization_code"]
-                                           :response_types ["code"]
-                                           :token_endpoint_auth_method "none"))))
-                         (-state-put :client-id (plist-get client :client_id))
-                         (plist-get client :client_id)))))
-    (append (list :client-id client-id) metadata)))
+                                         "POST" (alist-get 'registration_endpoint metadata)
+                                         '((client_name . "Emacs")
+                                           (redirect_uris . ["http://127.0.0.1/"])
+                                           (grant_types . ["authorization_code"])
+                                           (response_types . ["code"])
+                                           (token_endpoint_auth_method . "none")))))
+                         (-state-put :client-id (alist-get 'client_id client))
+                         (alist-get 'client_id client)))))
+    (cons (cons 'client-id client-id) metadata)))
 
 (defun -oauth-http-response (message)
   "Return an HTTP response with MESSAGE as body."
@@ -362,10 +362,10 @@ VERIFIER is the PKCE code verifier.  Return a futur of a cons (CODE
                                       finish nil "timed out"))
           (message "Please approve Emacs in your web browser")
           (browse-url
-           (concat (plist-get client :authorization_endpoint) "?"
+           (concat (alist-get 'authorization_endpoint client) "?"
                    (url-build-query-string
                     `((response_type code)
-                      (client_id ,(plist-get client :client-id))
+                      (client_id ,(alist-get 'client-id client))
                       (redirect_uri ,redirect)
                       (state ,state)
                       (scope ,(string-join egent-t3-oauth-scopes " "))
@@ -377,7 +377,7 @@ VERIFIER is the PKCE code verifier.  Return a futur of a cons (CODE
 
 (defun -login (client)
   "Obtain an access token for CLIENT, with the user's approval.
-Return a futur of the token, a plist."
+Return a futur of the token, an alist."
   (let ((verifier (with-temp-buffer
                     (set-buffer-multibyte nil)
                     (dotimes (_ 96) (insert (random 256)))
@@ -386,28 +386,28 @@ Return a futur of the token, a plist."
     (futur-let* ((authorization <- (-authorization-code client verifier))
                  (response
                   <- (-http
-                      "POST" (plist-get client :token_endpoint)
+                      "POST" (alist-get 'token_endpoint client)
                       '(("Content-Type" . "application/x-www-form-urlencoded"))
                       (url-build-query-string
                        `((grant_type authorization_code)
                          (code ,(car authorization))
-                         (client_id ,(plist-get client :client-id))
+                         (client_id ,(alist-get 'client-id client))
                          (redirect_uri ,(cdr authorization))
                          (code_verifier ,verifier)))))
                  (token (ignore-errors (-json-parse (nth 2 response)))))
-      (unless (plist-get token :access_token)
+      (unless (alist-get 'access_token token)
         (error "Getting a token failed: %s"
-               (or (plist-get token :error_description)
-                   (plist-get token :error)
+               (or (alist-get 'error_description token)
+                   (alist-get 'error token)
                    (string-trim (nth 2 response)))))
-      (setf (plist-get token 'timestamp) (time-convert nil 'integer))
+      (setf (alist-get 'timestamp token) (time-convert nil 'integer))
       token)))
 
 (defun -token-valid-p (token)
-  "Return non-nil if TOKEN, a plist, is a valid access token."
-  (and (plist-get token :access_token)
-       (if-let* ((delta (plist-get token :expires_in)))
-           (time-less-p nil (+ (plist-get token 'timestamp) delta))
+  "Return non-nil if TOKEN, an alist, is a valid access token."
+  (and (alist-get 'access_token token)
+       (if-let* ((delta (alist-get 'expires_in token)))
+           (time-less-p nil (+ (alist-get 'timestamp token) delta))
          t)))
 
 (defun -ensure-token ()
@@ -455,8 +455,7 @@ the entire request when its body is not ASCII."
             (cons (encode-coding-string name 'us-ascii)
                   (encode-coding-string value 'us-ascii)))
           `(("Content-Type" . "application/json")
-            ("Authorization" . ,(concat "Bearer " (plist-get (-connection-token conn)
-                                                             :access_token)))
+            ("Authorization" . ,(concat "Bearer " (alist-get 'access_token (-connection-token conn))))
             ,@(when-let* ((id (-connection-session-id conn)))
                 `(("Mcp-Session-Id" . ,id)))
             ,@(when-let* ((version (-connection-protocol-version conn)))
@@ -498,15 +497,16 @@ Return a futur of the list of messages in the response."
   "Send the JSON-RPC request METHOD with PARAMS to CONN.
 Return a futur of the result."
   (let ((id (incf (-connection-next-id conn))))
-    (futur-let* ((messages <- (-post conn `(:jsonrpc "2.0" :id ,id
-                                               :method ,method :params ,params)))
-                 (reply (seq-find (lambda (m) (equal (plist-get m :id) id))
-                                  messages)))
+    (futur-let*
+        ((messages <- (-post conn `((jsonrpc . "2.0") (id . ,id)
+                                    (method . ,method) (params . ,params))))
+         (reply (seq-find (lambda (m) (equal (alist-get 'id m) id))
+                          messages)))
       (cond
        ((not reply) (error "No response from the server"))
-       ((plist-get reply :error)
-        (signal 'error (list (plist-get (plist-get reply :error) :message))))
-       (t (plist-get reply :result))))))
+       ((alist-get 'error reply)
+        (signal 'error (list (alist-get 'message (alist-get 'error reply)))))
+       (t (alist-get 'result reply))))))
 
 (defun -connect ()
   "Return a futur of a connection to `egent-t3-url'."
@@ -514,12 +514,12 @@ Return a futur of the result."
                (conn (-connection-create :url egent-t3-url :token token))
                (result <- (-request
                            conn "initialize"
-                           `(:protocolVersion ,-protocol-version
-                             :capabilities ,(make-hash-table)
-                             :clientInfo (:name "egent" :version "0")))))
-    (setf (-connection-protocol-version conn) (plist-get result :protocolVersion))
-    (futur-let* ((_ <- (-post conn '(:jsonrpc "2.0"
-                                        :method "notifications/initialized"))))
+                           `((protocolVersion . ,-protocol-version)
+                             (capabilities . ,(make-hash-table))
+                             (clientInfo . ((name . "egent") (version . "0")))))))
+    (setf (-connection-protocol-version conn) (alist-get 'protocolVersion result))
+    (futur-let* ((_ <- (-post conn '((jsonrpc . "2.0")
+                                        (method . "notifications/initialized")))))
       conn)))
 
 (defun -get-connection ()
@@ -537,29 +537,29 @@ Return a futur of the result."
 
 (defun -tool-result (result)
   "Return the value of a tools/call RESULT, or signal an error."
-  (let ((text (seq-some (lambda (c) (plist-get c :text))
-                        (plist-get result :content))))
+  (let ((text (seq-some (lambda (c) (alist-get 'text c))
+                        (alist-get 'content result))))
     (cond
-     ((eq (plist-get result :isError) t)
+     ((eq (alist-get 'isError result) t)
       (let ((failure (ignore-errors (-json-parse text))))
         (signal 'error
-                (list (or (and (listp failure) (plist-get failure :message))
+                (list (or (and (listp failure) (alist-get 'message failure))
                           text "Tool call failed")))))
-     ((plist-get result :structuredContent))
+     ((alist-get 'structuredContent result))
      (text (condition-case nil
                (-json-parse text)
              (json-parse-error text))))))
 
 (defun -call (name &optional arguments retried)
-  "Call the T3 MCP tool NAME with ARGUMENTS, a plist.
+  "Call the T3 MCP tool NAME with ARGUMENTS, an alist.
 Return a futur of the result.  If the server rejects the token or the
 MCP session, connect again and retry once, unless RETRIED."
   (futur-let*
       ((conn <- (-get-connection))
        (result <- (-request conn "tools/call"
-                            `( :name ,name
-                               ,@(when arguments
-                                   `(:arguments ,arguments))))))
+                            `((name . ,name)
+                              ,@(when arguments
+                                  `((arguments . ,arguments)))))))
     :on-error (lambda (err)
                 (pcase err
                   ((and `(egent-t3-http-error ,_ ,status)
@@ -583,20 +583,20 @@ MCP session, connect again and retry once, unless RETRIED."
 (defun -providers (session)
   "Return the providers of SESSION's server that can be used."
   (seq-filter (lambda (p)
-                (and (plist-get p :models)
-                     (seq-empty-p (plist-get p :constraints))))
-              (plist-get (-session-capabilities session) :providers)))
+                (and (alist-get 'models p)
+                     (seq-empty-p (alist-get 'constraints p))))
+              (alist-get 'providers (-session-capabilities session))))
 
 (defun -instance-spec (session)
   "Return the description of the selected provider instance of SESSION."
-  (seq-find (lambda (p) (equal (plist-get p :providerInstanceId)
+  (seq-find (lambda (p) (equal (alist-get 'providerInstanceId p)
                                (-session-instance session)))
             (-providers session)))
 
 (defun -model-spec (session)
   "Return the description of the selected model of SESSION, if known."
-  (seq-find (lambda (m) (equal (plist-get m :id) (-session-model session)))
-            (plist-get (-instance-spec session) :models)))
+  (seq-find (lambda (m) (equal (alist-get 'id m) (-session-model session)))
+            (alist-get 'models (-instance-spec session))))
 
 (defun -option-name (id)
   "Return a readable name for the model option ID, such as \"fastMode\"."
@@ -613,24 +613,25 @@ MCP session, connect again and retry once, unless RETRIED."
 
 (defun -model-selection (session)
   "Return the model selection of SESSION, for the MCP tools."
-  `(:instanceId ,(-session-instance session)
-    :model ,(-session-model session)
+  `((instanceId . ,(-session-instance session))
+    (model . ,(-session-model session))
     ,@(when-let* ((options (-session-model-options session)))
-        `(:options ,(vconcat (mapcar (lambda (cell)
-                                       (list :id (car cell) :value (cdr cell)))
-                                     options))))))
+        `((options . ,(vconcat (mapcar (lambda (cell)
+                                         `((id . ,(car cell))
+                                           (value . ,(cdr cell))))
+                                       options)))))))
 
 (defun -select-model (session model)
   "Select MODEL in SESSION, dropping the options it doesn't support."
   (setf (-session-model session) model)
-  (let ((specs (plist-get (-model-spec session) :options)))
+  (let ((specs (alist-get 'options (-model-spec session))))
     (setf (-session-model-options session)
           (seq-filter
            (lambda (cell)
              (when-let* ((spec (seq-find (lambda (o)
-                                           (equal (plist-get o :id) (car cell)))
+                                           (equal (alist-get 'id o) (car cell)))
                                          specs)))
-               (member (cdr cell) (-list (plist-get spec :values)))))
+               (member (cdr cell) (-list (alist-get 'values spec)))))
            (-session-model-options session)))))
 
 (defun -apply-option (session id value)
@@ -640,9 +641,7 @@ MCP session, connect again and retry once, unless RETRIED."
      (unless (equal value (-session-instance session))
        (setf (-session-instance session) value
              (-session-model-options session) nil)
-       (-select-model session (plist-get (seq-first (plist-get (-instance-spec session)
-                                                                  :models))
-                                            :id))))
+       (-select-model session (alist-get 'id (seq-first (alist-get 'models (-instance-spec session)))))))
     ("model" (-select-model session value))
     ("runtimeMode"
      (when (egent--session-id session)
@@ -657,19 +656,20 @@ MCP session, connect again and retry once, unless RETRIED."
 Return a futur."
   (if-let* ((id (egent--session-id session)))
       (-call "t3_thread_configure"
-                `(:threadId ,id :modelSelection ,(-model-selection session)))
+                `((threadId . ,id)
+                  (modelSelection . ,(-model-selection session))))
     (futur-done nil)))
 
 ;;; Timeline items
 
 (defun -item-state (item)
   "Return the part of ITEM that determines how it is displayed."
-  (list (plist-get item :status) (plist-get item :title)
-        (plist-get item :text)))
+  (list (alist-get 'status item) (alist-get 'title item)
+        (alist-get 'text item)))
 
 (defun -final-p (item)
   "Return non-nil if timeline ITEM will not change any more."
-  (not (member (plist-get item :status) '("pending" "running" "waiting"))))
+  (not (member (alist-get 'status item) '("pending" "running" "waiting"))))
 
 (defun -tool-status (status)
   "Translate a T3 item STATUS into an ACP tool call status."
@@ -681,13 +681,13 @@ Return a futur."
 
 (defun -tool-title (item)
   "Return the title of ITEM, a timeline item shown as a tool call."
-  (let* ((type (plist-get item :type))
+  (let* ((type (alist-get 'type item))
          (label (or (cdr (assoc type -item-labels)) type))
-         (title (plist-get item :title))
+         (title (alist-get 'title item))
          (tool (and (equal type "dynamic_tool")
                     (string-match "\"toolName\": *\"\\([^\"]+\\)\""
-                                  (or (plist-get item :text) ""))
-                    (match-string 1 (plist-get item :text)))))
+                                  (or (alist-get 'text item) ""))
+                    (match-string 1 (alist-get 'text item)))))
     (cond (tool tool)
           ((and title (not (string-empty-p title))
                 (not (string-equal-ignore-case title label)))
@@ -702,12 +702,12 @@ Return a futur."
 
 (defun -show-item (session item)
   "Display timeline ITEM in SESSION's buffer, or update it."
-  (let ((id (plist-get item :itemId))
-        (text (string-trim-right (or (plist-get item :text) "")))
+  (let ((id (alist-get 'itemId item))
+        (text (string-trim-right (or (alist-get 'text item) "")))
         (final (-final-p item)))
-    (when (eq (plist-get item :textTruncated) t)
+    (when (eq (alist-get 'textTruncated item) t)
       (setq text (concat text "\n[…]")))
-    (pcase (plist-get item :type)
+    (pcase (alist-get 'type item)
       ("user_message"
        (if (member text (-session-sent session))
            (setf (-session-sent session)
@@ -719,14 +719,14 @@ Return a futur."
       ("system_notice" (egent--notice session text))
       ("error" (egent--notice session text 'egent-error))
       ("approval_request"
-       (when (equal (plist-get item :status) "waiting")
+       (when (equal (alist-get 'status item) "waiting")
          (egent--notice session
-                  (concat (or (plist-get item :title) "Approval requested")
+                  (concat (or (alist-get 'title item) "Approval requested")
                           (if (string-empty-p text) "" (concat "\n" text))
                           "\nApprove or deny it in the T3 web UI.")
                   'egent-question)))
       ("user_input_request"
-       (when (equal (plist-get item :status) "waiting")
+       (when (equal (alist-get 'status item) "waiting")
          (futur-bind (-answer-questions session)
                      #'ignore
                      (lambda (err)
@@ -735,7 +735,7 @@ Return a futur."
        (egent--update-tool-call session id
                                 `((title . ,(-tool-title item))
                                   (kind . ,type)
-                                  (status . ,(-tool-status (plist-get item :status)))
+                                  (status . ,(-tool-status (alist-get 'status item)))
                                   (content . (( :type text :text ,text
                                                 :face 'egent-activity)))
                                   (files . ,(and final (-visited-files session)))))))))
@@ -745,32 +745,32 @@ Return a futur."
 Advance the position of SESSION past the items in final form."
   (let ((settled t))
     (dolist (item items)
-      (let ((id (plist-get item :itemId))
+      (let ((id (alist-get 'itemId item))
             (state (-item-state item)))
         (unless (equal state (gethash id (-session-items session)))
           (puthash id state (-session-items session))
           (-show-item session item))
         (if (and settled (-final-p item))
-            (setf (-session-position session) (plist-get item :position))
+            (setf (-session-position session) (alist-get 'position item))
           (setq settled nil))))))
 
 (defun -pump (session)
   "Read the new items of SESSION's thread and display them.
-Return a futur of the thread's last read state, a plist with keys
-:thread and :recentRuns, as returned by `t3_thread_read'."
+Return a futur of the thread's last read state, an alist with keys
+`thread' and `recentRuns', as returned by `t3_thread_read'."
   (named-let page ()
     (futur-let* ((value <- (-call "t3_thread_read"
-                                     `(:threadId ,(egent--session-id session)
-                                       :view "activity" :limit 100
-                                       :maxCharsPerItem 20000
-                                       :afterPosition
-                                       ,(-session-position session))))
-                 (items (-list (plist-get value :items))))
+                                     `((threadId . ,(egent--session-id session))
+                                       (view . "activity") (limit . 100)
+                                       (maxCharsPerItem . 20000)
+                                       (afterPosition
+                                        . ,(-session-position session)))))
+                 (items (-list (alist-get 'items value))))
       (egent--with-session-buffer session
         (-show-items session items))
-      (let ((title (plist-get (plist-get value :thread) :title)))
+      (let ((title (alist-get 'title (alist-get 'thread value))))
         (egent--update-title session title))
-      (if (and (eq (plist-get value :hasMore) t)
+      (if (and (eq (alist-get 'hasMore value) t)
                ;; Make sure there is progress.
                (seq-find #'-final-p items))
           (page)
@@ -779,18 +779,18 @@ Return a futur of the thread's last read state, a plist with keys
 ;;; Questions
 
 (defun -ask (session question)
-  "Ask QUESTION, a plist from `t3_pending_request', in SESSION's buffer.
+  "Ask QUESTION, an alist from `t3_pending_request', in SESSION's buffer.
 Return a futur of the answer."
-  (let ((multiple (eq (plist-get question :multiSelect) t)))
+  (let ((multiple (eq (alist-get 'multiSelect question) t)))
     (futur-let* ((answer <- (egent--ask-question
                              session
-                             `((name . ,(plist-get question :header))
-                               (description . ,(plist-get question :question))
+                             `((name . ,(alist-get 'header question))
+                               (description . ,(alist-get 'question question))
                                (options
                                 . ,(mapcar (lambda (o)
-                                             `((name . ,(plist-get o :label))
-                                               (description . ,(plist-get o :description))))
-                                           (-list (plist-get question :options))))
+                                             `((name . ,(alist-get 'label o))
+                                               (description . ,(alist-get 'description o))))
+                                           (-list (alist-get 'options question))))
                                (multiple . ,multiple)))))
       (unless answer
         (error "Question not answered"))
@@ -799,29 +799,30 @@ Return a futur of the answer."
 (defun -answer-questions (session)
   "Ask the pending questions of SESSION's thread and send the answers.
 Return a futur."
-  (let ((thread (egent--session-id session)))
-    (futur-let* ((pending <- (-call "t3_pending_request"
-                                       `(:action "list" :threadId ,thread))))
-      (named-let next ((ids (-list (plist-get pending :requestIds))))
-        (when ids
-          (futur-let* ((request <- (-call "t3_pending_request"
-                                             `(:action "read" :threadId ,thread
-                                               :requestId ,(car ids))))
-                       (answers (make-hash-table :test #'equal))
-                       (_ <- (named-let ask ((questions (-list
-                                                         (plist-get request
-                                                                    :questions))))
-                               (when questions
-                                 (futur-let* ((answer <- (-ask session
-                                                                  (car questions))))
-                                   (puthash (plist-get (car questions) :id)
-                                            answer answers)
-                                   (ask (cdr questions))))))
-                       (_ <- (-call "t3_pending_request"
-                                       `(:action "respond" :threadId ,thread
-                                         :requestId ,(car ids)
-                                         :answers ,answers))))
-            (next (cdr ids))))))))
+  (futur-let*
+      ((thread (egent--session-id session))
+       (pending <- (-call "t3_pending_request"
+                          `((action . "list") (threadId . ,thread)))))
+    (named-let next ((ids (-list (alist-get 'requestIds pending))))
+      (when ids
+        (futur-let*
+            ((request <- (-call "t3_pending_request"
+                                `((action . "read") (threadId . ,thread)
+                                  (requestId . ,(car ids)))))
+             (answers (make-hash-table :test #'equal))
+             (_ <- (named-let ask ((questions (-list
+                                               (alist-get 'questions request))))
+                     (when questions
+                       (futur-let* ((answer <- (-ask session
+                                                     (car questions))))
+                         (puthash (alist-get 'id (car questions))
+                                  answer answers)
+                         (ask (cdr questions))))))
+             (_ <- (-call "t3_pending_request"
+                          `((action . "respond") (threadId . ,thread)
+                            (requestId . ,(car ids))
+                            (answers . ,answers)))))
+          (next (cdr ids)))))))
 
 ;;; Polling
 
@@ -833,16 +834,15 @@ Return a futur."
   "Return the status of the run of SESSION's prompt turn, given VALUE.
 VALUE is as returned by `t3_thread_read'.  Return nil if the run is
 not known yet."
-  (let* ((thread (plist-get value :thread))
-         (latest (plist-get thread :latestRunId)))
+  (let* ((thread (alist-get 'thread value))
+         (latest (alist-get 'latestRunId thread)))
     (unless (-session-run session)
       ;; The run is the first one after those known before the prompt.
       (unless (equal latest (-session-latest-run session))
         (setf (-session-run session) latest)))
     (when-let* ((run (-session-run session)))
-      (plist-get (seq-find (lambda (r) (equal (plist-get r :runId) run))
-                           (plist-get value :recentRuns))
-                 :status))))
+      (alist-get 'status (seq-find (lambda (r) (equal (alist-get 'runId r) run))
+                                   (alist-get 'recentRuns value))))))
 
 (defun -follow (session)
   "Poll SESSION's thread until the run of the current prompt turn ends.
@@ -856,11 +856,12 @@ Return a futur of the stop reason."
       ((and (pred stringp) (pred (not -active-p))) status)
       (_
        (futur-let* ((_ <- (-call "t3_thread_wait"
-                                    `(:threadId ,(egent--session-id session)
+                                    `((threadId . ,(egent--session-id session))
                                       ,@(when-let* ((run (-session-run
                                                           session)))
-                                          `(:runId ,run))
-                                      :timeoutMs ,(round (* 1000 egent-t3-poll-interval))))))
+                                          `((runId . ,run)))
+                                      (timeoutMs
+                                       . ,(round (* 1000 egent-t3-poll-interval)))))))
          (-follow session))))))
 
 (defun -tick (session)
@@ -893,20 +894,20 @@ Return a futur of the stop reason."
 
 (defun -projects ()
   "Return a futur of the list of live projects of the server."
-  (futur-let* ((value <- (-call "t3_project_list" '(:limit 100))))
-    (seq-remove (lambda (p) (or (plist-get p :archivedAt)
-                                (plist-get p :deletedAt)))
-                (-list (plist-get value :projects)))))
+  (futur-let* ((value <- (-call "t3_project_list" '((limit . 100)))))
+    (seq-remove (lambda (p) (or (alist-get 'archivedAt p)
+                                (alist-get 'deletedAt p)))
+                (-list (alist-get 'projects value)))))
 
 (defun -project-of (directory projects)
   "Return the innermost project among PROJECTS containing DIRECTORY."
   (car (seq-sort-by
-        (lambda (p) (length (plist-get p :workspaceRoot)))
+        (lambda (p) (length (alist-get 'workspaceRoot p)))
         #'>
         (seq-filter (lambda (p)
-                      (and (plist-get p :workspaceRoot)
+                      (and (alist-get 'workspaceRoot p)
                            (file-in-directory-p directory
-                                                (plist-get p :workspaceRoot))))
+                                                (alist-get 'workspaceRoot p))))
                     projects))))
 
 (defun -find-project (directory)
@@ -916,19 +917,19 @@ register one, if `egent-t3-create-projects' allows."
   (futur-let* ((projects <- (-projects))
                (project (-project-of directory projects)))
     (cond
-     (project (plist-get project :id))
+     (project (alist-get 'id project))
      ((not egent-t3-create-projects)
       (error "No T3 project contains %s" (abbreviate-file-name directory)))
      (t
       (futur-let* ((created <- (-call
                                 "t3_project_create"
-                                `(:title ,(file-name-nondirectory
-                                           (directory-file-name directory))
-                                  :workspaceRoot ,(directory-file-name
-                                                   (expand-file-name directory))))))
-        (or (plist-get created :id)
-            (plist-get created :projectId)
-            (plist-get (plist-get created :project) :id)))))))
+                                `((title . ,(file-name-nondirectory
+                                             (directory-file-name directory)))
+                                  (workspaceRoot . ,(directory-file-name
+                                                     (expand-file-name directory)))))))
+        (or (alist-get 'id created)
+            (alist-get 'projectId created)
+            (alist-get 'id (alist-get 'project created))))))))
 
 (defun -project-threads (project-id)
   "Return a futur of the threads of the project with PROJECT-ID.
@@ -936,11 +937,11 @@ If PROJECT-ID is nil, return the threads of all projects."
   (named-let page ((cursor 0) (threads nil))
     (futur-let* ((value <- (-call "t3_thread_list"
                                      `(,@(if project-id
-                                             `(:projectId ,project-id)
-                                           '(:allProjects t))
-                                       :cursor ,cursor :limit 100)))
-                 (threads (append threads (-list (plist-get value :threads)))))
-      (if-let* ((next (plist-get value :nextCursor)))
+                                             `((projectId . ,project-id))
+                                           '((allProjects . t)))
+                                       (cursor . ,cursor) (limit . 100))))
+                 (threads (append threads (-list (alist-get 'threads value)))))
+      (if-let* ((next (alist-get 'nextCursor value)))
           (page next threads)
         threads))))
 
@@ -955,27 +956,26 @@ If PROJECT-ID is nil, return the threads of all projects."
                     (-project-threads nil)
                   (named-let each ((todo (seq-filter
                                           (lambda (p)
-                                            (and (plist-get p :workspaceRoot)
+                                            (and (alist-get 'workspaceRoot p)
                                                  (file-in-directory-p
-                                                  (plist-get p :workspaceRoot)
+                                                  (alist-get 'workspaceRoot p)
                                                   directory)))
                                           projects))
                                    (threads nil))
                     (if (not todo)
                         (futur-done threads)
                       (futur-let* ((more <- (-project-threads
-                                             (plist-get (car todo) :id))))
+                                             (alist-get 'id (car todo)))))
                         (each (cdr todo) (append threads more))))))))
     (mapcar (lambda (thread)
-              (list :id (plist-get thread :threadId)
-                    :title (plist-get thread :title)
-                    :directory
-                    (plist-get (seq-find (lambda (p)
-                                           (equal (plist-get p :id)
-                                                  (plist-get thread :projectId)))
-                                         projects)
-                               :workspaceRoot)
-                    :updated (plist-get thread :updatedAt)))
+              `((id . ,(alist-get 'threadId thread))
+                (title . ,(alist-get 'title thread))
+                (directory
+                 . ,(alist-get 'workspaceRoot (seq-find (lambda (p)
+                                           (equal (alist-get 'id p)
+                                                  (alist-get 'projectId thread)))
+                                         projects)))
+                (updated . ,(alist-get 'updatedAt thread))))
             threads)))
 (defun -initial-selection (session)
   "Choose the provider and model of SESSION from its config and the defaults."
@@ -983,39 +983,37 @@ If PROJECT-ID is nil, return the threads of all projects."
          (caps (-session-capabilities session))
          (providers (-providers session))
          (find (lambda (id)
-                 (seq-find (lambda (p) (equal (plist-get p :providerInstanceId) id))
+                 (seq-find (lambda (p) (equal (alist-get 'providerInstanceId p) id))
                            providers)))
          (instance (or (plist-get config :provider)
-                       (and (funcall find (plist-get caps :inheritedProviderInstanceId))
-                            (plist-get caps :inheritedProviderInstanceId))
-                       (plist-get (car providers) :providerInstanceId)
+                       (and (funcall find (alist-get 'inheritedProviderInstanceId caps))
+                            (alist-get 'inheritedProviderInstanceId caps))
+                       (alist-get 'providerInstanceId (car providers))
                        (error "The server has no usable provider"))))
     (setf (-session-instance session) instance)
     (-select-model session
                       (or (plist-get config :model)
-                          (and (equal instance (plist-get caps :inheritedProviderInstanceId))
-                               (plist-get caps :inheritedModel))
-                          (plist-get (seq-first (plist-get (funcall find instance)
-                                                           :models))
-                                     :id)))))
+                          (and (equal instance (alist-get 'inheritedProviderInstanceId caps))
+                               (alist-get 'inheritedModel caps))
+                          (alist-get 'id (seq-first (alist-get 'models (funcall find instance))))))))
 
 (defun -load-thread (session)
   "Load the existing thread of SESSION: its settings and timeline.
 Return a futur."
   (let ((id (egent--session-id session)))
-    (futur-let* ((config <- (-call "t3_thread_configure" `(:threadId ,id)))
-                 (selection (plist-get config :modelSelection)))
-      (setf (-session-instance session) (plist-get selection :instanceId)
-            (-session-model session) (plist-get selection :model)
+    (futur-let* ((config <- (-call "t3_thread_configure" `((threadId . ,id))))
+                 (selection (alist-get 'modelSelection config)))
+      (setf (-session-instance session) (alist-get 'instanceId selection)
+            (-session-model session) (alist-get 'model selection)
             (-session-model-options session)
-            (mapcar (lambda (o) (cons (plist-get o :id) (plist-get o :value)))
-                    (plist-get selection :options))
-            (-session-runtime-mode session) (plist-get config :runtimeMode))
+            (mapcar (lambda (o) (cons (alist-get 'id o) (alist-get 'value o)))
+                    (alist-get 'options selection))
+            (-session-runtime-mode session) (alist-get 'runtimeMode config))
       (setf (-session-interaction-mode session) nil)
       (egent--refresh-session-menus session)
       (futur-let* ((value <- (-pump session)))
         (setf (-session-latest-run session)
-              (plist-get (plist-get value :thread) :latestRunId))
+              (alist-get 'latestRunId (alist-get 'thread value)))
         nil))))
 
 (cl-defmethod egent--session-start ((session -session))
@@ -1039,19 +1037,21 @@ Return a futur."
 (defun -launch (session text)
   "Create the thread of SESSION with TEXT as first prompt.
 Return a futur."
-  (futur-let* ((result <- (-call
-                           "t3_thread_launch"
-                           `(:title "New thread"
-                             :generateTitle t
-                             :projectId ,(-session-project-id session)
-                             :message ,text
-                             :modelSelection ,(-model-selection session)
-                             :interactionMode ,(or (-session-interaction-mode session) "default")
-                             ,@(when-let* ((mode (-session-runtime-mode
-                                                  session)))
-                                 `(:runtimeMode ,mode))))))
-    (setf (egent--session-id session) (plist-get result :threadId)
-          (-session-run session) (plist-get result :runId))
+  (futur-let*
+      ((result <- (-call
+                   "t3_thread_launch"
+                   `((title . "New thread")
+                     (generateTitle . t)
+                     (projectId . ,(-session-project-id session))
+                     (message . ,text)
+                     (modelSelection . ,(-model-selection session))
+                     (interactionMode
+                      . ,(or (-session-interaction-mode session) "default"))
+                     ,@(when-let* ((mode (-session-runtime-mode
+                                          session)))
+                         `((runtimeMode . ,mode)))))))
+    (setf (egent--session-id session) (alist-get 'threadId result)
+          (-session-run session) (alist-get 'runId result))
     ;; The modes can't change from now on.
     (setf (-session-interaction-mode session) nil)
     (egent--refresh-session-menus session)
@@ -1063,11 +1063,11 @@ Return a futur."
   (futur-let* ((_ <- (if (egent--session-id session)
                          (futur-let* ((result <- (-call
                                                   "t3_thread_send"
-                                                  `(:threadId ,(egent--session-id session)
-                                                    :message ,text
-                                                    :mode "queue"))))
+                                                  `((threadId . ,(egent--session-id session))
+                                                    (message . ,text)
+                                                    (mode . "queue")))))
                            (setf (-session-run session)
-                                 (plist-get result :runId))
+                                 (alist-get 'runId result))
                            nil)
                        (-launch session text)))
                (reason <- (-follow session)))
@@ -1079,9 +1079,9 @@ Return a futur."
   (when-let* ((thread (egent--session-id session)))
     (futur-let*
         ((_ <- (-call "t3_thread_interrupt"
-                      `( :threadId ,thread
-                         ,@(when-let* ((run (-session-run session)))
-                             `(:runId ,run))))))
+                      `((threadId . ,thread)
+                        ,@(when-let* ((run (-session-run session)))
+                            `((runId . ,run)))))))
       :on-error (lambda (err)
                   (egent--report-failure session "Cancelling" err))
       nil)))
@@ -1101,25 +1101,25 @@ Return a futur."
      (when (cdr (-providers session))
        (list (funcall setting "provider" "Provider" (-session-instance session)
                       (mapcar (lambda (p)
-                                `(,(plist-get p :providerInstanceId)
-                                  (name . ,(or (plist-get p :displayName)
-                                               (plist-get p :providerInstanceId)))))
+                                `(,(alist-get 'providerInstanceId p)
+                                  (name . ,(or (alist-get 'displayName p)
+                                               (alist-get 'providerInstanceId p)))))
                               (-providers session)))))
      (list (funcall setting "model" "Model" (-session-model session)
                     (mapcar (lambda (m)
-                              `(,(plist-get m :id)
-                                (name . ,(or (plist-get m :label) (plist-get m :id)))))
-                            (plist-get (-instance-spec session) :models))))
+                              `(,(alist-get 'id m)
+                                (name . ,(or (alist-get 'label m) (alist-get 'id m)))))
+                            (alist-get 'models (-instance-spec session)))))
      (mapcar (lambda (o)
-               (let ((id (plist-get o :id)))
+               (let ((id (alist-get 'id o)))
                  (funcall setting id (-option-name id)
                           (-value-id (if-let* ((cell (assoc id (-session-model-options session))))
                                          (cdr cell)
-                                       (or (plist-get o :default)
-                                           (seq-first (plist-get o :values)))))
+                                       (or (alist-get 'default o)
+                                           (seq-first (alist-get 'values o)))))
                           (mapcar (lambda (v) `(,(-value-id v) (name . ,(-value-name v))))
-                                  (-list (plist-get o :values))))))
-             (plist-get (-model-spec session) :options))
+                                  (-list (alist-get 'values o))))))
+             (alist-get 'options (-model-spec session)))
      ;; These can't change once the thread exists.
      (unless started
        (list (funcall setting "runtimeMode" "Runtime mode"
@@ -1128,8 +1128,7 @@ Return a futur."
                             (mapcan
                              (lambda (m)
                                (when (member (car m)
-                                             (or (-list (plist-get (-instance-spec session)
-                                                                   :runtimeModes))
+                                             (or (-list (alist-get 'runtimeModes (-instance-spec session)))
                                                  (mapcar #'car -runtime-modes)))
                                  (list `(,(car m) (name . ,(cdr m))))))
                              -runtime-modes)))
@@ -1141,7 +1140,7 @@ Return a futur."
 
 (cl-defmethod egent--session-set-options ((session -session) options)
   (condition-case err
-      (let ((specs (plist-get (-model-spec session) :options)))
+      (let ((specs (alist-get 'options (-model-spec session))))
         (pcase-dolist (`(,id . ,value) options)
           (pcase id
             ("mode" (when (egent--session-id session)
@@ -1150,10 +1149,10 @@ Return a futur."
             (_ (-apply-option
                 session id
                 ;; Model options have JSON values; recover them from the id.
-                (if-let* ((spec (seq-find (lambda (o) (equal (plist-get o :id) id))
+                (if-let* ((spec (seq-find (lambda (o) (equal (alist-get 'id o) id))
                                           specs)))
                     (seq-find (lambda (v) (equal (-value-id v) value))
-                              (-list (plist-get spec :values))
+                              (-list (alist-get 'values spec))
                               value)
                   value)))))
         (futur-let* ((_ <- (-configure session)))

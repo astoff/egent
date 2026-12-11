@@ -51,11 +51,8 @@
 
 (require 'cl-lib)
 (require 'comint)
-(require 'format-spec)
 (require 'futur)
-(require 'icons)
 (require 'project)
-(require 'subr-x)
 (require 'tabulated-list)
 (require 'transient)
 (require 'treesit)
@@ -1777,8 +1774,8 @@ initialize further slots of `egent--session'."
   "List the sessions saved by PROVIDER, a key of `egent-providers'.
 If DIRECTORY is non-nil, list only the sessions in that directory or, if
 the backend has a notion of projects, those of the projects inside it.
-Return a futur of a list of plists with keys :id, :title, :directory and
-:updated (an ISO 8601 time string), where only :id is mandatory.
+Return a futur of a list of alists with keys `id', `title', `directory'
+and `updated' (an ISO 8601 time string), where only `id' is mandatory.
 
 The backend handles the `list-sessions' action, with PROVIDER and
 DIRECTORY as arguments."
@@ -1792,7 +1789,7 @@ DIRECTORY as arguments."
 
 (defun -saved-session-time (saved)
   "Return the time of the last update of STORED, a saved session, or nil."
-  (when-let* ((updated (plist-get saved :updated)))
+  (when-let* ((updated (alist-get 'updated saved)))
     (ignore-errors
       (let ((current-time-list nil))
         (encode-time (parse-time-string updated))))))
@@ -1823,7 +1820,7 @@ columns.  The annotation starts at COLUMN of the window."
                                  'face face)
                 "  " (propertize
                       (-truncate-left
-                       (if-let* ((directory (plist-get saved :directory)))
+                       (if-let* ((directory (alist-get 'directory saved)))
                            (abbreviate-file-name directory)
                          "")
                        40)
@@ -1838,8 +1835,8 @@ most recently updated first.  The annotations are aligned like those of
 `marginalia-mode' with `marginalia-align' set to `left': at the width of
 the longest candidate, rounded up to a multiple of 10, and at least 20."
   (let* ((cands (mapcar (lambda (saved)
-                          (cons (or (plist-get saved :title)
-                                    (plist-get saved :id))
+                          (cons (or (alist-get 'title saved)
+                                    (alist-get 'id saved))
                                 saved))
                         (sort sessions
                               :key (lambda (saved)
@@ -1927,17 +1924,17 @@ prefix argument, also ask for the directory first."
          (name (unless (string-empty-p name) name))
          (saved (when name
                    (seq-find (lambda (saved)
-                               (or (equal name (plist-get saved :id))
-                                   (equal name (plist-get saved :title))))
+                               (or (equal name (alist-get 'id saved))
+                                   (equal name (alist-get 'title saved))))
                              (-saved-sessions provider directory)))))
     (pop-to-buffer
      (if saved
          (-new-session provider
                        (file-name-as-directory
-                        (expand-file-name (or (plist-get saved :directory)
+                        (expand-file-name (or (alist-get 'directory saved)
                                               directory)))
-                       (plist-get saved :id)
-                       (plist-get saved :title))
+                       (alist-get 'id saved)
+                       (alist-get 'title saved))
        (-new-session provider directory nil name)))))
 
 (defun -new-session (provider directory &optional id title)
@@ -2239,7 +2236,7 @@ current directory."
 
 (defvar-local -saved-sessions nil
   "Alist (PROVIDER . SESSIONS) of the saved sessions in the session list.
-SESSIONS is a list of plists, as returned by `egent--provider-sessions'.")
+SESSIONS is a list of alists, as returned by `egent--provider-sessions'.")
 
 (defvar-local -session-menu-pending 0
   "Number of providers whose saved sessions are being listed.")
@@ -2295,13 +2292,13 @@ has no id yet."
 
 (defun -saved-session-entry (provider saved)
   "Return the session list entry of STORED, a saved session of PROVIDER."
-  (list (cons provider (plist-get saved :id))
+  (list (cons provider (alist-get 'id saved))
         (vector (propertize "inactive" 'face 'shadow)
                 (-format-time (-saved-session-time saved))
                 (symbol-name provider)
-                (truncate-string-to-width (or (plist-get saved :title) "") 40
+                (truncate-string-to-width (or (alist-get 'title saved) "") 40
                                           nil nil t)
-                (if-let* ((directory (plist-get saved :directory)))
+                (if-let* ((directory (alist-get 'directory saved)))
                     (abbreviate-file-name directory)
                   ""))))
 
@@ -2330,7 +2327,7 @@ that this list may have shown it."
      (mapcar #'-open-session-entry open)
      (mapcan (pcase-lambda (`(,provider . ,sessions))
                (mapcan (lambda (saved)
-                         (unless (member (cons provider (plist-get saved :id)) ids)
+                         (unless (member (cons provider (alist-get 'id saved)) ids)
                            (list (-saved-session-entry provider saved))))
                        sessions))
              -saved-sessions))))
@@ -2396,15 +2393,15 @@ If the session at point is saved, resume it in a new buffer."
            (user-error "The session buffer has been killed"))
           (`(,provider . ,session-id)
            (let ((saved (seq-find (lambda (saved)
-                                     (equal (plist-get saved :id) session-id))
+                                     (equal (alist-get 'id saved) session-id))
                                    (alist-get provider -saved-sessions))))
              (-new-session provider
                            (file-name-as-directory
-                            (or (plist-get saved :directory)
+                            (or (alist-get 'directory saved)
                                 list-buffers-directory
                                 default-directory))
                            session-id
-                           (plist-get saved :title))))))))
+                           (alist-get 'title saved))))))))
 
 (defun egent-session-menu-visit ()
   "Show the session at point, resuming it if it is saved."
