@@ -36,8 +36,7 @@
 ;; - `egent-claude' talks to Claude Code directly, in its streaming mode.
 ;; - `egent-t3' drives threads of a T3 Code server.
 ;;
-;; Entry points: `egent-find-session' starts a session,
-;; `egent-pop-to-session' shows the session of the current project and
+;; Entry points: `egent-find-session' starts a session and
 ;; `egent-list-sessions' lists the sessions.
 ;;
 ;; Writing a backend: define a struct including `egent--session',
@@ -2215,14 +2214,6 @@ with completion."
       (-session-close session)
       (-notice session "Session terminated.")
       (-refresh-session-menus session))))
-
-;;;###autoload
-(defun egent-pop-to-session ()
-  "Pop to the session associated with the current buffer.
-This is the most recently used session whose directory contains the
-current directory."
-  (interactive)
-  (pop-to-buffer (-session-buffer (-current-session))))
 
 ;;; Session list
 
