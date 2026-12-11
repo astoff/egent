@@ -1894,25 +1894,24 @@ completion and then looks up the chosen one."
 (defun egent-find-session (provider directory &optional name)
   "Start a session with PROVIDER working in DIRECTORY and show its buffer.
 NAME is the id or title of a session saved by PROVIDER, which is then
-resumed, or else the title of the new session.  If NAME is nil or
-empty, start a new untitled session.  This always makes a new buffer;
-to show an open session, use `egent-pop-to-session' or
-`egent-list-sessions'.
+resumed, or else the title of the new session.  If that session is
+already open, show its buffer instead.  If NAME is nil or empty, start a
+new untitled session.
 
 Interactively, ask for the provider, among those given by
 `egent-default-provider', unless there is only one.  Then ask for a
-session, offering the saved sessions of the provider for completion;
-an empty answer starts a new session.  The directory is the current
+session, offering the saved sessions of the provider for completion; an
+empty answer starts a new session.  The directory is the current
 project's root or, outside of projects, `default-directory'.  With a
-prefix argument, also ask for the directory first."
+prefix argument, also ask for a directory."
   (interactive
-   (let* ((root (if-let* ((project (project-current)))
+   (let* ((provider (-read-provider))
+          (root (if-let* ((project (project-current)))
                     (project-root project)
                   default-directory))
           (directory (if current-prefix-arg
                          (read-directory-name "Directory: " root root t)
-                       root))
-          (provider (-read-provider)))
+                       root)))
      (list provider
            directory
            (completing-read
@@ -1921,21 +1920,24 @@ prefix argument, also ask for the directory first."
                                    (-saved-sessions provider directory))
             nil nil nil '-session-history))))
   (let* ((directory (file-name-as-directory (expand-file-name directory)))
-         (name (unless (string-empty-p name) name))
+         (name (unless (length= name 0) name))
          (saved (when name
                    (seq-find (lambda (saved)
                                (or (equal name (alist-get 'id saved))
                                    (equal name (alist-get 'title saved))))
-                             (-saved-sessions provider directory)))))
+                             (-saved-sessions provider directory))))
+         (open (when saved
+                 (-session-menu-entry-buffer
+                  (cons provider (alist-get 'id saved))))))
     (pop-to-buffer
-     (if saved
-         (-new-session provider
-                       (file-name-as-directory
-                        (expand-file-name (or (alist-get 'directory saved)
-                                              directory)))
-                       (alist-get 'id saved)
-                       (alist-get 'title saved))
-       (-new-session provider directory nil name)))))
+     (or open
+         (when saved
+           (let-alist saved
+             (-new-session provider
+                           (file-name-as-directory
+                            (expand-file-name (or .directory directory)))
+                           .id .title)))
+         (-new-session provider directory nil name)))))
 
 (defun -new-session (provider directory &optional id title)
   "Start a session with PROVIDER in DIRECTORY and return its buffer.
@@ -2284,8 +2286,8 @@ has no id yet."
                          ("terminated" 'shadow)
                          (_ 'default)))
            (-format-time (-session-updated session))
-           (symbol-name provider)
            (truncate-string-to-width (or (-session-title session) "") 40 nil nil t)
+           (symbol-name provider)
            (abbreviate-file-name (-session-directory session))))))
 
 (defun -saved-session-entry (provider saved)
@@ -2293,12 +2295,11 @@ has no id yet."
   (list (cons provider (alist-get 'id saved))
         (vector (propertize "inactive" 'face 'shadow)
                 (-format-time (-saved-session-time saved))
-                (symbol-name provider)
                 (truncate-string-to-width (or (alist-get 'title saved) "") 40
                                           nil nil t)
+                (symbol-name provider)
                 (if-let* ((directory (alist-get 'directory saved)))
-                    (abbreviate-file-name directory)
-                  ""))))
+                    (abbreviate-file-name directory) ""))))
 
 (defun -session-menu-includes-p (session)
   "Return non-nil if the session list in the current buffer shows SESSION.
@@ -2380,11 +2381,13 @@ Return nil if the session is not open."
                         (equal (-session-id session) session-id))))
                (buffer-list)))))
 
-(defun -session-menu-buffer-at-point ()
-  "Return the buffer of the session at point, opening it if needed.
-If the session at point is saved, resume it in a new buffer."
+(defun -session-menu-buffer-at-point (&optional ensure)
+  "Return the buffer of the session at point, optionally opening it.
+If the session at point is not open, resume it when ENSURE is non-nil
+and signal an error otherwise."
   (let ((id (or (tabulated-list-get-id) (user-error "No session here"))))
     (or (-session-menu-entry-buffer id)
+        (unless ensure (user-error "No open session here"))
         (pcase id
           ((pred bufferp)
            (-session-menu-print)
@@ -2404,28 +2407,23 @@ If the session at point is saved, resume it in a new buffer."
 (defun egent-session-menu-visit ()
   "Show the session at point, resuming it if it is saved."
   (interactive nil egent-session-menu-mode)
-  (pop-to-buffer (-session-menu-buffer-at-point)))
+  (pop-to-buffer (-session-menu-buffer-at-point t)))
 
 (defun egent-session-menu-display ()
   "Show the session at point in another window, without selecting it."
   (interactive nil egent-session-menu-mode)
-  (display-buffer (-session-menu-buffer-at-point) t))
-
-(defun -session-menu-open-buffer ()
-  "Return the buffer of the open session at point, or signal an error."
-  (or (-session-menu-entry-buffer (tabulated-list-get-id))
-      (user-error "No open session here")))
+  (display-buffer (-session-menu-buffer-at-point t) t))
 
 (defun egent-session-menu-quit-session ()
   "Terminate the session at point, keeping its buffer."
   (interactive nil egent-session-menu-mode)
-  (with-current-buffer (-session-menu-open-buffer)
+  (with-current-buffer (-session-menu-buffer-at-point)
     (egent-quit)))
 
 (defun egent-session-menu-kill-buffer ()
   "Kill the buffer of the session at point, terminating the session."
   (interactive nil egent-session-menu-mode)
-  (kill-buffer (-session-menu-open-buffer))
+  (kill-buffer (-session-menu-buffer-at-point))
   (-session-menu-print))
 
 (defun egent-rename-session (session title)
@@ -2435,7 +2433,7 @@ session of the current session buffer."
   (interactive
    (let ((session (cond
                    ((derived-mode-p 'egent-session-menu-mode)
-                    (buffer-local-value '-session (-session-menu-open-buffer)))
+                    (buffer-local-value '-session (-session-menu-buffer-at-point)))
                    ((derived-mode-p 'egent-session-mode) -session)
                    (t (user-error "Not in a session or session list")))))
      (list session
@@ -2466,8 +2464,8 @@ providers, most recently updated first.
   :interactive nil
   (setq tabulated-list-format [("State" 10 t)
                                ("Updated" 10 -session-menu-time<)
-                               ("Provider" 10 t)
                                ("Title" 40 t)
+                               ("Provider" 10 t)
                                ("Directory" 0 t)]
         tabulated-list-sort-key '("Updated" . t)
         tabulated-list-entries #'-session-menu-entries
@@ -2509,45 +2507,45 @@ ask, redisplay all of them and reset no cache."
         (-session-menu-print)))))
 
 ;;;###autoload
-(defun egent-list-sessions (&optional directory)
+(defun egent-list-sessions (&optional project)
   "List the open sessions and the sessions saved by the providers.
 
-If DIRECTORY is non-nil, list only the sessions in DIRECTORY,
-considering only the providers named by the directory-local value of
-`egent-default-provider'.
+If PROJECT is a project object or a directory (as a string), list only
+the sessions in it, considering only the providers named by the
+directory-local value of `egent-default-provider'.
 
-If DIRECTORY is nil, list all sessions for `egent-default-provider'.
+If PROJECT is nil, list all sessions, considering only the providers
+named by the default value of `egent-default-provider'.
 
-Interactively, ask for DIRECTORY if a prefix argument is given."
+Interactively, use the current project.  With one prefix argument, ask
+for a directory.  With two prefix arguments, list all sessions."
   (interactive
-   (list (when current-prefix-arg
-           (let ((dir (if-let* ((project (project-current)))
-                          (project-root project)
-                        default-directory)))
-             (read-directory-name "List sessions in: " dir dir t)))))
-  (let* ((directory (and directory
-                         (file-name-as-directory (expand-file-name directory))))
+   (list (pcase (prefix-numeric-value current-prefix-arg)
+           (16 nil)
+           (4 (read-directory-name "List sessions in: " nil nil t))
+           (_ (or (project-current) default-directory)))))
+  (let* ((directory (cond ((stringp project) (file-name-as-directory
+                                              (expand-file-name project)))
+                          (project (project-root project))))
          (providers (if directory
                         (let ((default-directory directory))
                           (with-temp-buffer
                             (hack-dir-local-variables-non-file-buffer)
                             egent-default-provider))
-                      egent-default-provider))
+                      (default-value 'egent-default-provider)))
          (buffer (get-buffer-create
-                  (cond
-                   (directory
-                    (format "*Egent Sessions: %s*"
-                            (file-name-nondirectory
-                             (directory-file-name directory))))
-                   (providers
-                    (format "*Egent Sessions: %s*"
-                            (mapconcat #'symbol-name (ensure-list providers) ",")))
-                   (t "*Egent Sessions*")))))
+                  (cond ((stringp project)
+                         (format "*Egent Sessions: %s*"
+                                 (file-name-nondirectory
+                                  (directory-file-name directory))))
+                        (project (format "*Egent Sessions: %s*"
+                                         (project-name project)))
+                        (t "*Egent Sessions*")))))
     (with-current-buffer buffer
       (egent-session-menu-mode)
-      (setq egent-default-provider providers
-            default-directory (or directory (expand-file-name "~/"))
-            list-buffers-directory directory)
+      (setq egent-default-provider providers)
+      (setq default-directory (or directory (expand-file-name "~/")))
+      (setq list-buffers-directory directory)
       (-list-saved-sessions)
       (-session-menu-print))
     (pop-to-buffer buffer)))

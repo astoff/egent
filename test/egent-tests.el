@@ -471,8 +471,8 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
           (kill-buffer buffer))))))
 
 (ert-deftest egent-session-interactive ()
-  ;; The prompts are: the directory, with a prefix argument; the
-  ;; provider, unless there is only one; always the session.
+  ;; The prompts are: the provider, unless there is only one; the
+  ;; directory, with a prefix argument; always the session.
   (let ((egent-providers `((fake :backend acp
                             :command ("python3" ,-agent-script))
                            (other :backend acp)))
@@ -491,7 +491,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (dolist (case '((nil (egent-default-provider . nil)
                              ("Provider" "Session (empty for a new one)"))
                         (4 (egent-default-provider . nil)
-                           ("Directory" "Provider" "Session (empty for a new one)"))
+                           ("Provider" "Directory" "Session (empty for a new one)"))
                         (nil (egent-default-provider . fake)
                              ("Session (empty for a new one)"))
                         (4 (egent-default-provider . fake)
@@ -510,6 +510,24 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
             (should (eq (car args) 'fake))
             (should (equal (cadr args) root))
             (should (equal (caddr args) ""))))))))
+
+(ert-deftest egent-find-session-open ()
+  ;; Finding a session that is already open shows its buffer, rather
+  ;; than resuming it in a new one.
+  (-with-session
+    (let* ((buffer (current-buffer))
+           (id (egent--session-id -session))
+           (count (length (buffer-list))))
+      (should id)
+      (cl-letf (((symbol-function 'egent--saved-sessions)
+                 (lambda (&rest _) `(((id . ,id) (title . "Open one"))))))
+        (save-window-excursion
+          (should (eq (egent-find-session 'fake temporary-file-directory id)
+                      buffer))
+          (should (eq (egent-find-session 'fake temporary-file-directory
+                                          "Open one")
+                      buffer))
+          (should (= (length (buffer-list)) count)))))))
 
 (ert-deftest egent-completion-answers ()
   (-with-session
@@ -687,11 +705,11 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
     (let ((session-buffer (current-buffer)))
       (egent-list-sessions)
       (unwind-protect
-          (with-current-buffer "*Egent Sessions: fake*"
+          (with-current-buffer "*Egent Sessions*"
             (-wait (lambda () (zerop egent--session-menu-pending)))
             (goto-char (point-min))
             ;; The open session comes first, being the most recent.
-            (should (string-match-p "^ idle +[0-9:]+ +fake "
+            (should (string-match-p "^ idle +[0-9:]+ .* fake +/"
                                     (buffer-substring (pos-bol) (pos-eol))))
             (should (equal (tabulated-list-get-id)
                            (cons 'fake (egent--session-id
@@ -699,7 +717,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                                                             session-buffer)))))
             ;; Then the saved one.
             (forward-line 1)
-            (should (string-match-p "^ inactive +2026-11-27 +fake +Old session"
+            (should (string-match-p "^ inactive +2026-11-27 +Old session +fake "
                                     (buffer-substring (pos-bol) (pos-eol))))
             ;; Resume it.
             (egent-session-menu-visit)
@@ -723,14 +741,14 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                         (-send "again")))
                     ;; In the list, point follows the resumed session,
                     ;; which is now open and second.
-                    (with-current-buffer "*Egent Sessions: fake*"
+                    (with-current-buffer "*Egent Sessions*"
                       (egent--session-menu-print)
                       (should (equal (tabulated-list-get-id) '(fake . "stored-1")))
                       (should (= (line-number-at-pos) 2))
                       (should (string-match-p "^ idle "
                                               (buffer-substring (pos-bol) (pos-eol))))))
                 (kill-buffer))))
-        (kill-buffer "*Egent Sessions: fake*")))))
+        (kill-buffer "*Egent Sessions*")))))
 
 (ert-deftest egent-session-name ()
   ;; Futur continuations don't see `let' bindings, so set the global
@@ -797,27 +815,27 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                   (should-not egent-default-provider)
                   (should-not list-buffers-directory)
                   (should (= (length (egent--session-menu-entries)) 3))))
-              ;; 2. All directories, but only the current providers.
-              (with-temp-buffer
-                (setq egent-default-provider '(b a))
-                (egent-list-sessions)
-                (push (get-buffer "*Egent Sessions: b,a*") buffers)
-                (with-current-buffer "*Egent Sessions: b,a*"
-                  (should (equal default-directory (expand-file-name "~/")))
-                  (should-not list-buffers-directory)
-                  (should (equal egent-default-provider '(b a)))
-                  (should-not list-buffers-directory)
-                  (should (= (length (egent--session-menu-entries)) 3)))
-                (setq egent-default-provider 'a)
-                (egent-list-sessions)
-                (push (get-buffer "*Egent Sessions: a*") buffers)
-                (with-current-buffer "*Egent Sessions: a*"
-                  (should (equal (mapcar #'car (egent--session-menu-entries))
-                                 '((a . "a"))))))
+              ;; 2. All directories, but only the default providers.
+              (let ((saved (default-value 'egent-default-provider)))
+                (unwind-protect
+                    (progn
+                      (setq-default egent-default-provider '(b a))
+                      (egent-list-sessions)
+                      (push (get-buffer "*Egent Sessions*") buffers)
+                      (with-current-buffer "*Egent Sessions*"
+                        (should (equal default-directory (expand-file-name "~/")))
+                        (should-not list-buffers-directory)
+                        (should (equal egent-default-provider '(b a)))
+                        (should (= (length (egent--session-menu-entries)) 3)))
+                      (setq-default egent-default-provider 'a)
+                      (egent-list-sessions)
+                      (with-current-buffer "*Egent Sessions*"
+                        (should (equal (mapcar #'car (egent--session-menu-entries))
+                                       '((a . "a"))))))
+                  (setq-default egent-default-provider saved)))
               ;; 3. A directory, and the providers of its dir-locals,
-              ;; whatever the current buffer says.
+              ;; whatever the default value says.
               (with-temp-buffer
-                (setq egent-default-provider 'a)
                 (egent-list-sessions root)
                 (let ((name (format "*Egent Sessions: %s*"
                                     (file-name-nondirectory
@@ -832,6 +850,96 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                       (should (= (length entries) 1))
                       (should (equal (car (car entries)) '(b . "b"))))))))
           (dolist (dir (list root outside))
+            (delete-directory dir t))
+          (mapc #'kill-buffer (delq nil buffers)))))))
+
+(ert-deftest egent-session-menu-revert-follows-providers ()
+  ;; Changing the buffer-local providers of a session list and
+  ;; reverting it lists the sessions of the new providers.
+  ;; Futur continuations don't see `let' bindings, so set the global
+  ;; value.
+  (let ((saved egent-providers)
+        (buffers nil))
+    (setq egent-providers '((a :backend acp) (b :backend acp)))
+    (cl-letf (((symbol-function 'egent--provider-sessions)
+               (lambda (&rest _) (futur-done nil))))
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (dolist (provider '(a b))
+                (with-current-buffer (generate-new-buffer " *egent-open*")
+                  (push (current-buffer) buffers)
+                  (egent-session-mode)
+                  (setq egent--session
+                        (egent-acp--session-create
+                         :buffer (current-buffer) :provider (list provider)
+                         :id (symbol-name provider)))))
+              (with-temp-buffer
+                (egent-list-sessions)
+                (push (get-buffer "*Egent Sessions*") buffers))
+              (with-current-buffer "*Egent Sessions*"
+                (-wait (lambda () (zerop egent--session-menu-pending)))
+                (should (equal (sort (mapcar #'car (egent--session-menu-entries))
+                                     :key #'car)
+                               '((a . "a") (b . "b"))))
+                (setq-local egent-default-provider 'b)
+                (revert-buffer)
+                (-wait (lambda () (zerop egent--session-menu-pending)))
+                (should (equal (mapcar #'car (egent--session-menu-entries))
+                               '((b . "b"))))
+                (setq-local egent-default-provider '(a b))
+                (revert-buffer)
+                (-wait (lambda () (zerop egent--session-menu-pending)))
+                (should (equal (sort (mapcar #'car (egent--session-menu-entries))
+                                     :key #'car)
+                               '((a . "a") (b . "b"))))))
+          (setq egent-providers saved)
+          (mapc #'kill-buffer (delq nil buffers)))))))
+
+(ert-deftest egent-list-sessions-project-and-prefix ()
+  ;; A project object, and the interactive prefix arguments.
+  (let* ((egent-providers '((a :backend acp)))
+         (root (file-name-as-directory (make-temp-file "egent-proj" t)))
+         (other (file-name-as-directory (make-temp-file "egent-other" t)))
+         (name (file-name-nondirectory (directory-file-name root)))
+         (buffers nil))
+    (cl-letf (((symbol-function 'egent--list-saved-sessions) #'ignore)
+              ((symbol-function 'project-current)
+               (lambda (&rest _) (cons 'transient root)))
+              ((symbol-function 'read-directory-name)
+               (lambda (&rest _) other)))
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              ;; A project object.
+              (egent-list-sessions (cons 'transient root))
+              (push (get-buffer (format "*Egent Sessions: %s*" name)) buffers)
+              (with-current-buffer (car buffers)
+                (should (equal default-directory root))
+                (should (equal list-buffers-directory root)))
+              ;; No prefix: the current project.
+              (kill-buffer (pop buffers))
+              (call-interactively #'egent-list-sessions)
+              (push (get-buffer (format "*Egent Sessions: %s*" name)) buffers)
+              (with-current-buffer (car buffers)
+                (should (equal list-buffers-directory root)))
+              ;; One prefix argument: ask for a directory.
+              (let ((current-prefix-arg '(4)))
+                (call-interactively #'egent-list-sessions))
+              (let ((buffer (get-buffer
+                             (format "*Egent Sessions: %s*"
+                                     (file-name-nondirectory
+                                      (directory-file-name other))))))
+                (push buffer buffers)
+                (with-current-buffer buffer
+                  (should (equal list-buffers-directory other))))
+              ;; Two prefix arguments: everything.
+              (let ((current-prefix-arg '(16)))
+                (call-interactively #'egent-list-sessions))
+              (push (get-buffer "*Egent Sessions*") buffers)
+              (with-current-buffer "*Egent Sessions*"
+                (should-not list-buffers-directory)))
+          (dolist (dir (list root other))
             (delete-directory dir t))
           (mapc #'kill-buffer (delq nil buffers)))))))
 
