@@ -1697,6 +1697,7 @@ it instead.
   (add-to-invisibility-spec '(egent-hidden . t))
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
   (setq-local indent-line-function #'ignore)
+  (setq-local filter-buffer-substring-function #'-filter-buffer-substring)
   ;; Font lock never fontifies session buffers, since it would remove the
   ;; `face' properties we put on blocks.  Markdown is rendered when it is
   ;; displayed, by a function we register with jit-lock.
@@ -1714,6 +1715,24 @@ it instead.
     (make-pipe-process :name "egent" :buffer (current-buffer)
                        :noquery t :filter #'ignore))
   (goto-char (point-max)))
+
+(defun -filter-buffer-substring (beg end &optional delete)
+  "Return the visible text between BEG and END, as a string.
+If DELETE is non-nil, delete the whole region, including invisible text.
+Used as `filter-buffer-substring-function' in session buffers."
+  ;; TODO: This bluntly removes all Markdown markup.  It would be
+  ;; nicer to preserve markup of elements entirely contained in the
+  ;; region.
+  (let ((string (buffer-substring--filter beg end delete))
+        (pos 0)
+        (pieces nil))
+    (while-let ((end (and (< pos (length string))
+                          (next-single-property-change pos 'invisible string
+                                                       (length string)))))
+      (unless (invisible-p (get-text-property pos 'invisible string))
+        (push (substring string pos end) pieces))
+      (setq pos end))
+    (apply #'concat (nreverse pieces))))
 
 (defun -kill-buffer-hook ()
   "Terminate the session of the buffer being killed."
