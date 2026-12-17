@@ -68,27 +68,76 @@
 Each element has the form (NAME . PLIST), where NAME is a symbol.
 PLIST can contain the following keys:
 
-  :backend      The backend symbol, `acp', `claude' or `t3'.
-  :command      For ACP agents, the command line as a list of strings.
-  :wrapper      A command to put in front of the commands Egent runs for
-                this provider, overriding `egent-command-wrapper'.
-  :mode         The id of a mode to switch to when the session starts.
-  :options      An alist of (ID . VALUE) config options to set when the
-                session starts, for example ((\"model\" . \"haiku\")).
+  :backend The backend symbol, `acp', `claude' or `t3'.
+  :wrapper A modifier for every subprocess this provider starts.
+           Overrides `egent-command-wrapper', which see.
+  :options An alist of (ID . VALUE) config options to set when the
+           session starts, for example ((\"model\" . \"haiku\")).  The
+           mode is the option \"mode\".
 
-Backends can recognize further keys; see for example `egent-t3'.
-The customization interface offers ready-made PLISTs for some agents."
-  :type '(alist :key-type (symbol :tag "Name")
-                :value-type
-                (choice (const :tag "Claude via ACP" (:backend acp :command ("claude-agent-acp")))
-                        (const :tag "Claude via SDK" (:backend claude))
-                        (const :tag "Pi" (:backend acp :command ("pi-acp")))
-                        (const :tag "Codex" (:backend acp :command ("codex-acp")))
-                        (const :tag "Gemini"
-                               (:backend acp :command ("gemini" "--experimental-acp")))
-                        (const :tag "OpenCode" (:backend acp :command ("opencode" "acp")))
-                        (const :tag "T3" (:backend t3))
-                        (sexp :tag "Custom provider"))))
+Backends can recognize further keys; for example `acp' requires a
+:command entry.  The customization interface offers ready-made PLISTs
+for some agents."
+  :type
+  (cl-labels ((match-provider (sym &optional cmd)
+                (lambda (_ it)
+                  (and (listp it)
+                       (eq sym (plist-get it :backend))
+                       (or (not cmd) (equal cmd (plist-get it :command)))))))
+    `(alist
+      :key-type (symbol :tag "Name")
+      :value-type
+      (choice
+       (sexp :tag "Claude Agent via SDK"
+             :match ,(match-provider 'claude))
+       (sexp :tag "T3"
+             :match ,(match-provider 't3))
+       ,@(let ((file (expand-file-name "acp-registry.json"
+                                       (file-name-directory
+                                        (or (macroexp-file-name)
+                                            default-directory)))))
+           (unless (file-exists-p file)
+             (with-temp-file file
+               (url-insert-file-contents
+                "https://cdn.agentclientprotocol.com\
+/registry/v1/latest/registry.json")))
+           (when (file-exists-p file)
+             (with-temp-buffer
+               (insert-file-contents file)
+               (let ((prefix (pcase system-type
+                               ('darwin "darwin-")
+                               ('windows-nt "windows-")
+                               ('gnu/linux "linux-")))
+                     (registry (json-parse-buffer :object-type 'alist
+                                                  :array-type 'list)))
+                 (mapcan
+                  (lambda (agent)
+                    (let-alist agent
+                      (when-let*
+                          ((command
+                            (cond
+                             (.distribution.npx
+                              `("npx" "-y" ,.distribution.npx.package
+                                ,@.distribution.npx.args))
+                             (.distribution.uvx
+                              `("uvx" ,.distribution.uvx.package
+                                ,@.distribution.uvx.args))
+                             ((when-let* ((_ (stringp prefix))
+                                          (entry (seq-find
+                                                  (lambda (it)
+                                                    (string-prefix-p
+                                                     prefix
+                                                     (symbol-name (car it))))
+                                                  .distribution.binary)))
+                                ;; Assume the binary is installed on PATH.
+                                (cons (file-name-nondirectory
+                                       (alist-get 'cmd (cdr entry)))
+                                      (alist-get 'args (cdr entry))))))))
+                        (list `(sexp :tag ,(concat .name " via ACP")
+                                     :match ,(match-provider 'acp command)
+                                     :value (:backend acp :command ,command))))))
+                  (alist-get 'agents registry))))))
+       (sexp :tag "Custom provider")))))
 
 (defcustom egent-default-provider nil
   "Name of the provider to use, or a list of names, or nil for all.
