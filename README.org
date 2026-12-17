@@ -1,0 +1,162 @@
+#+title: Egent --- Emacs interface to coding agents
+
+#+begin_quote
+[!NOTE]
+This package includes LLM-generated code.
+#+end_quote
+
+Egent is an interface to coding agents with a "good, old Emacs" UI
+style.  The vision is to provide a solid and lightweight foundation
+which you can extend using your Elisp chops or an LLM.
+
+Main features:
+
+- Comint-style buffer for agent interaction.
+- Streaming Markdown rendering of agent output via =markdown-ts-mode=.
+- Session listing buffer with live updates.
+- Resuming saved sessions (to-do: forking).
+- Completion of slash commands and file names in the prompt.
+- Multi-backend architecture.
+
+Egent currently includes 3 backends.
+
+- *ACP*: interact with any agent that speaks the [[https://agentclientprotocol.com][Agent Client
+  Protocol]].  This covers many agents, but is not always as
+  feature-complete as the original user interface or a dedicated
+  integration.
+- *Claude Code*: talks to the =claude= program directly, in its
+  streaming JSON mode.  Requires the Python package
+  =claude-agent-sdk=, which can be installed via =pip=.
+- *T3 Code*: interact with a running T3 Code server.
+
+** Try it out
+
+Egent requires Emacs 31 and the [[https://elpa.gnu.org/packages/futur.html][futur]] package from ELPA.  To install
+Egent, you can use
+
+#+begin_src
+M-x package-vc-install RET https://github.com/astoff/egent RET
+#+end_src
+
+Next, tell Egent about one or more agents you have installed.  The
+customize interface can guide you, so try:
+
+#+begin_src
+M-x customize-variable RET egent-providers RET
+#+end_src
+
+Now you're ready to call =M-x egent-find-session RET= to start a
+session or resume an existing one.
+
+** Usage
+
+The main entry points of this package are:
+
+- =egent-find-session=: Start a session or resume a saved one.  You
+  will be asked for the provider (unless there is only one) and for
+  the session to resume.  Enter an empty answer to start a new session.
+  With a prefix argument, you are also asked for a directory to run
+  the session.  The default is to use the project root, or
+  =default-directory= when outside of a project.
+- =egent-list-sessions=: List the open sessions and the sessions the
+  providers have saved in a tabulated list buffer.  Use a prefix
+  argument to choose a directory, or =C-u C-u= to list all sessions
+  without directory restrictions.
+
+The session buffer is a comint buffer.  The following additional
+commands are available:
+
+- =egent-cancel= (=C-c C-c=): Interrupt the agent and discard queued
+  prompts.
+- =egent-session-settings= (=C-c C-s=): Show the settings menu (model,
+  permissions mode, etc.).
+- =egent-rename-session= (=C-c C-r=): Change the title of the session.
+- =egent-quit= (=C-c C-d=): Kill the agent subprocess, keeping the
+  buffer open.
+- =egent-answer= (=C-c C-a=): Answer a pending permission request or
+  question, using the minibuffer.  (Alternatively, you can simply use
+  completion at point, =C-M-i=.)
+
+Typing =/= at the beginning of the prompt starts completing a slash
+command offered by the agent.  Similarly, the prefix =@= introduces
+file-name completion.
+
+** Configuration
+
+All agents are configured in the variable =egent-providers=, an alist
+whose keys are names of your choosing and whose values are property
+lists.  Here is an illustrative example:
+
+#+begin_src emacs-lisp
+(setopt egent-providers
+        '((claude                        ; any symbol you like to identify the provider
+           :backend claude
+           :options (("mode" . "auto"))) ; or "acceptEdits", "plan", etc.
+          (pi
+           :backend acp
+           :command "pi-acp"
+           :wrapper "bwrap ..."
+           :options (("mode" . "auto") ("model" . "some-model-id")))))
+#+end_src
+
+The following keys are recognized (individual backends may define
+more).
+
+- =:backend=: One of =acp=, =claude= or =t3=.
+- =:command=: The command to launch the agent.  Only required by the
+  =acp= backend.  If you don't know the command to launch your
+  favorite agent in ACP mode, use the customization form to get a
+  hint.
+- =:wrapper=: A modifier for every subprocess Egent launches, useful
+  for instance to run your agent inside a sandbox.  This overrides the
+  value of =egent-command-wrapper=; see its docstring for more
+  details.
+- =:options=: An alist of configuration options to set when the
+  session starts.  The ids are those you see in the settings menu.
+
+You can set up different providers not only to access different coding
+agents, but also as configuration presets of a given agent harness, or
+to access a given compute provider with different subscriptions.
+
+In any case, it is quite likely that you wish to map each of your
+Egent providers to one or more projects.  This can be done by setting
+the variable =egent-default-provider=, say by adding
+
+#+begin_src emacs-lisp
+;;; Directory Local Variables            -*- no-byte-compile: t -*-
+;;; For more information see (info "(emacs) Directory Variables")
+
+((nil . ((egent-default-provider . pi))))
+#+end_src
+
+to your project's [[https://www.gnu.org/software/emacs/manual/html_node/emacs/Directory-Variables.html][.dir-locals.el file]] (recall that the =nil= above
+means "apply to all major modes").  See the docstring of that variable
+for more details.
+
+For further configuration options, including faces and icons, peruse
+the customization group with
+
+#+begin_src
+M-x customize-group egent RET
+#+end_src
+
+** Similar packages
+
+This is how Egent compares, from my perspective, to similar packages.
+
+- [[https://github.com/xenodium/agent-shell][agent-shell]] is, like Egent, a comint-flavored interface to several
+  agents.  Unlike Egent it is tied to the ACP protocol and has a
+  maximalist approach to features and eye-candy.
+- [[https://github.com/tninja/aider.el][aider.el]], [[https://github.com/sczi/opencode.el/][opencode.el]], [[https://github.com/dnouri/pilish][pilish]], etc., are dedicated to a particular
+  harness.
+- Several other packages from MELPA run some harness TUI in a terminal
+  emulator inside Emacs; Egent on the other hand embraces the comint
+  a.k.a. dumb terminal approach.
+
+In summary, Egent chooses the following trade-offs:
+
+- Less code, with the right hooks for extensibility.
+- Fewer dependencies, without integrating with third-party extensions.
+- Follow the traditional Emacs UI style rather than staying close to
+  agent TUI fashion.
+- Backend agnostic, with hooks for backend-specific extensions.
