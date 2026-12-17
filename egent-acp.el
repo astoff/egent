@@ -426,14 +426,11 @@ PROVIDER is an element of `egent-providers', (NAME . PLIST)."
                            nil)))
 
 (defun -configure (session)
-  "Apply the initial :mode and :options of SESSION's provider configuration.
+  "Apply the initial :options of SESSION's provider configuration.
 Return a futur that completes when done."
-  (let* ((config (cdr (egent--session-provider session)))
-         (mode (plist-get config :mode)))
-    (egent--session-set-options
-     session
-     (append (when mode (list (cons "mode" mode)))
-             (plist-get config :options)))))
+  (egent--session-set-options
+   session
+   (plist-get (cdr (egent--session-provider session)) :options)))
 
 (defun -set-title (session title)
   "Tell the agent of SESSION that its title is TITLE, a string.

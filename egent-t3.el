@@ -27,11 +27,10 @@
 ;; connection asks to approve Emacs in a web browser.
 ;;
 ;; Configure a provider in `egent-providers' with `:backend t3'.  The
-;; following properties are recognized, besides `:mode' and
-;; `:options' (see `egent-providers'):
+;; following properties are recognized, besides `:options'
+;; (see `egent-providers'):
 ;;
 ;;   :provider  the provider instance id, such as "claudeAgent"
-;;   :model     the model id, such as "claude-haiku-5-5"
 ;;
 ;; The modes of a session are T3's interaction modes, and its config
 ;; options are the provider, the model, the model's options and the
@@ -992,10 +991,9 @@ If PROJECT-ID is nil, return the threads of all projects."
                        (error "The server has no usable provider"))))
     (setf (-session-instance session) instance)
     (-select-model session
-                      (or (plist-get config :model)
-                          (and (equal instance (alist-get 'inheritedProviderInstanceId caps))
-                               (alist-get 'inheritedModel caps))
-                          (alist-get 'id (seq-first (alist-get 'models (funcall find instance))))))))
+                   (or (and (equal instance (alist-get 'inheritedProviderInstanceId caps))
+                            (alist-get 'inheritedModel caps))
+                       (alist-get 'id (seq-first (alist-get 'models (funcall find instance))))))))
 
 (defun -load-thread (session)
   "Load the existing thread of SESSION: its settings and timeline.
@@ -1028,9 +1026,9 @@ Return a futur."
         (-initial-selection session)
         (let ((config (cdr (egent--session-provider session))))
           (pcase-dolist (`(,id . ,value) (plist-get config :options))
-            (-apply-option session id value))
-          (setf (-session-interaction-mode session)
-                (or (plist-get config :mode) "default"))
+            (if (equal id "mode")
+                (setf (-session-interaction-mode session) value)
+              (-apply-option session id value)))
           (egent--refresh-session-menus session))
         nil))))
 

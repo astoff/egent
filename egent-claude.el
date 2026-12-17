@@ -46,8 +46,8 @@
 ;; than in ~/.claude.
 ;;
 ;; Configure a provider in `egent-providers' with `:backend claude'.
-;; The following properties are recognized, besides `:mode' and
-;; `:options' (see `egent-providers'):
+;; The following properties are recognized, besides `:options'
+;; (see `egent-providers'):
 ;;
 ;;   :python-command  A command to run Python with access to the Claude
 ;;                    SDK.  The default is "python".
@@ -55,7 +55,6 @@
 ;;                    nil, which means to use the binary bundled in
 ;;                    the Python SDK.
 ;;   :wrapper  An override for `egent-command-wrapper', which see.
-;;   :model    The model, passed with `--model'.
 ;;
 ;; The modes of a session are Claude Code's permission modes.  There is
 ;; a config option for the model.  Saved sessions can be resumed and
@@ -76,8 +75,9 @@
 Recent models omit the text of their thinking by default, which leaves
 only empty thought blocks.  The value `summarized' asks for summaries
 and `highlights' for highlights of the thinking.  The value `omitted'
-and nil leave the default.  Providers can override this with the
-`:thinking-display' property."
+asks for no thinking text, and nil sends no request, leaving Claude
+Code's default.  Providers can override this with the
+\"thinking-display\" option in their `:options'."
   :type '(choice (const :tag "Summaries" summarized)
                  (const :tag "Highlights" highlights)
                  (const :tag "Omitted" omitted)
@@ -135,6 +135,9 @@ being streamed, a plist with keys :type and, for tool uses, :id.")
 Hash table of the ids of messages whose text was streamed.")
   (mode nil :documentation "Id of the current permission mode.")
   (model nil :documentation "Value of the current model.")
+  (thinking-display nil :documentation "\
+The current thinking display, one of the strings \"summarized\",
+\"highlights\" and \"omitted\", or nil if none was requested.")
   (usage-tokens nil :documentation "Tokens in the context after the last request.")
   (context-window nil :documentation "Size of the context window of the model.")
   (models nil :documentation "The models Claude Code reported, as in its initialize response.")
@@ -895,9 +898,7 @@ standard error."
                     ;; the first message arrives and `-handle-frame' picks it
                     ;; up.
                     (when-let* ((id (egent--session-id session)))
-                      (list "--resume" id))
-                    (when-let* ((model (plist-get config :model)))
-                      (list "--model" model)))))
+                      (list "--resume" id)))))
          (buffer (generate-new-buffer " *egent-claude*"))
          (default-directory (egent--session-directory session)))
     (egent--log-info "Starting %S" command)
@@ -958,10 +959,11 @@ Auto mode needs a model that supports it, as the `supportsAutoMode'
 property of the model says.  If the current model is not known, assume
 it does.  The mode in the provider configuration is always included."
   (let ((model (-model-info session (or (-session-model session)
-                                        (plist-get (cdr (egent--session-provider session))
-                                                   :model)
                                         "default")))
-        (configured (plist-get (cdr (egent--session-provider session)) :mode)))
+        (configured (alist-get "mode"
+                               (plist-get (cdr (egent--session-provider session))
+                                          :options)
+                               nil nil #'equal)))
     (append
      (seq-filter (lambda (mode)
                    (pcase (car mode)
@@ -981,30 +983,24 @@ If the current mode is no longer available, switch to the fallback."
                (not (assoc (-session-mode session) modes)))
       ;; The mode to switch to when the model changes to one without auto
       ;; mode, the closest one that still approves edits on its own.
-      (futur-bind (-set-mode session "acceptEdits")
+      (futur-bind (-set-option session "mode" "acceptEdits")
                   #'ignore
                   (lambda (err)
                     (egent--report-failure session "Switching to another mode" err))))))
 
 (defun -initial-model (session models)
   "Return the value of the initial model of SESSION, given the list of MODELS."
-  (let* ((config (cdr (egent--session-provider session)))
-         (current (or (plist-get config :model) "default")))
-    (or (alist-get 'value (seq-find (lambda (m)
-                                      (equal (alist-get 'resolvedModel m) current))
-                                    models))
-        current)))
+  (or (alist-get 'value (seq-find (lambda (m)
+                                    (equal (alist-get 'resolvedModel m) "default"))
+                                  models))
+      "default"))
 
 (defun -configure (session)
-  "Apply the initial :mode and :options of SESSION's provider configuration.
+  "Apply the initial :options of SESSION's provider configuration.
 Return a futur that completes when done."
-  (let* ((config (cdr (egent--session-provider session)))
-         (mode (plist-get config :mode)))
-    (egent--session-set-options
-     session
-     (append (when (and mode (not (equal mode (-session-mode session))))
-               (list (cons "mode" mode)))
-             (plist-get config :options)))))
+  (egent--session-set-options
+   session
+   (plist-get (cdr (egent--session-provider session)) :options)))
 
 (cl-defmethod egent--session-start ((session -session))
   (let ((resuming (and (egent--session-id session) t)))
@@ -1023,24 +1019,13 @@ Return a futur that completes when done."
                  (_ (setf (-session-mode session)
                           (or (alist-get 'current_permission_mode init) "default")))
                  (_ (egent--refresh-session-menus session))
-                 (_ <- (-set-thinking-display session))
+                 (_ <- (-set-option
+                        session "thinking-display"
+                        (and egent-claude-thinking-display
+                             (symbol-name egent-claude-thinking-display))))
                  (_ <- (if resuming (-replay session) (futur-done nil)))
                  (_ <- (-configure session)))
       t)))
-
-(defun -set-thinking-display (session)
-  "Ask Claude Code to report the thinking of the model in SESSION as configured.
-Return a futur that completes when done."
-  (let* ((config (cdr (egent--session-provider session)))
-         (display (if (plist-member config :thinking-display)
-                      (plist-get config :thinking-display)
-                    egent-claude-thinking-display)))
-    (if (memq display '(summarized highlights))
-        ;; With a null token budget, the model decides how much to think.
-        (-control session "set_max_thinking_tokens"
-                  :max_thinking_tokens :null
-                  :thinking_display (symbol-name display))
-      (futur-done nil))))
 
 ;;; Saved sessions
 
@@ -1146,19 +1131,26 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
                 (lambda (err)
                   (egent--report-failure session "Interrupting" err)))))
 
-(defun -set-mode (session mode-id)
-  "Switch SESSION to the permission mode MODE-ID.  Return a futur."
-  (futur-let* ((_ <- (-control session "set_permission_mode" :mode mode-id)))
-    (setf (-session-mode session) mode-id)
-    (egent--refresh-session-menus session)))
-
 (defun -set-option (session option-id value)
-  "Set the option OPTION-ID of SESSION to VALUE.  Return a futur."
+  "Set the option OPTION-ID of SESSION to VALUE.  Return a futur.
+For the option \"thinking-display\", a nil VALUE sends no request."
   (pcase option-id
+    ("mode"
+     (futur-let* ((_ <- (-control session "set_permission_mode" :mode value)))
+       (setf (-session-mode session) value)
+       (egent--refresh-session-menus session)))
     ("model"
      (futur-let* ((_ <- (-control session "set_model" :model value)))
        (setf (-session-model session) value)
        (-refresh-modes session)))
+    ("thinking-display"
+     (setf (-session-thinking-display session) value)
+     (if value
+         ;; With a null token budget, the model decides how much to think.
+         (-control session "set_max_thinking_tokens"
+                   :max_thinking_tokens :null
+                   :thinking_display value)
+       (futur-done nil)))
     (_ (futur-failed (list 'error (format "Unknown option: %s" option-id))))))
 
 (cl-defmethod egent--session-get-options ((session -session))
@@ -1177,6 +1169,12 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
             (unless (seq-find (lambda (m) (equal (alist-get 'value m) model))
                               (-session-models session))
               `((,model (name . ,model)))))))
+      ("thinking-display" (name . "Thinking display")
+       (description . "How Claude Code reports the model's thinking")
+       (value . ,(-session-thinking-display session))
+       (options . (("summarized" (name . "Summaries"))
+                   ("highlights" (name . "Highlights"))
+                   ("omitted" (name . "Omitted")))))
       ("mode" (name . "Permission mode")
        (description . "When Claude Code asks for permission")
        (value . ,(-session-mode session))
@@ -1189,9 +1187,7 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
   (named-let set ((options options))
     (pcase options
       (`((,id . ,value) . ,rest)
-       (futur-let* ((_ <- (pcase id
-                            ("mode" (-set-mode session value))
-                            (_ (-set-option session id value)))))
+       (futur-let* ((_ <- (-set-option session id value)))
          (set rest))))))
 
 (cl-defmethod egent--session-rename ((session -session) title)

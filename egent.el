@@ -630,7 +630,7 @@ Return nil if STATUS is nil or unknown."
 
 (defun -expand-prompt (event)
   "Show the lines of the abbreviated prompt at point, or where EVENT is."
-  (interactive (list last-input-event))
+  (interactive (list last-input-event) ignore)
   (let ((pos (if (mouse-event-p event)
                  (posn-point (event-start event))
                (point))))
@@ -2206,23 +2206,6 @@ with completion."
       (user-error "This agent has no settings"))
     (transient-setup '-settings-transient nil nil :scope session)))
 
-(defun egent-set-model (value)
-  "Set the model of the current session to VALUE, a model id."
-  (interactive
-   (let* ((setting (or (alist-get "model" (-session-get-options (-current-session))
-                                  nil nil #'equal)
-                       (user-error "This agent offers no choice of model")))
-          (choices (mapcar (lambda (c) (cons (alist-get 'name (cdr c)) (car c)))
-                           (alist-get 'options setting))))
-     (list (cdr (assoc (completing-read "Model: " choices nil t) choices)))))
-  (let ((session (-current-session)))
-    (futur-let* ((_ <- (condition-case err
-                           (-session-set-options session (list (cons "model" value)))
-                         (t (futur-failed err)))))
-      :on-error (lambda (err)
-                  (-report-failure session "Setting the model" err))
-      (-refresh-session-menus session))))
-
 (defun egent-quit ()
   "Terminate the current session, keeping its buffer."
   (interactive nil egent-session-mode)
@@ -2448,7 +2431,8 @@ session of the current session buffer."
                    (t (user-error "Not in a session or session list")))))
      (list session
            (read-string "Rename session to: "
-                        nil nil (-session-title session)))))
+                        nil nil (-session-title session))))
+   egent-session-mode egent-session-menu-mode)
   (futur-bind (condition-case err
                   (-session-rename session title)
                 (t (futur-failed err)))
