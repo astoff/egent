@@ -193,6 +193,14 @@ the text are kept.  The prompt is updated when the title changes."
 The changes are in the text before the prompt."
   :type 'hook)
 
+(defcustom egent-status-change-functions nil
+  "Abnormal hook run after the status of a session changed.
+Each function is called in the session buffer, if it is still live,
+with two arguments: the session and its previous status.  The new
+status is available as `egent--session-status'.  See the `status'
+slot of `egent--session' for the possible values."
+  :type 'hook)
+
 (defcustom egent-collapse-activity t
   "When to hide the details of agent thoughts and tool calls.
 If nil, never hide them.  If t, hide them from the start.  If
@@ -417,6 +425,23 @@ Cost of the session so far, a cons (AMOUNT . CURRENCY) or nil.")
     `(let ((,buf (-session-buffer ,session)))
        (when (buffer-live-p ,buf)
          (with-current-buffer ,buf ,@body)))))
+
+;; Setting the status runs `egent-status-change-functions'.
+(defun -set-status (session status)
+  "Set the status of SESSION to STATUS and return STATUS.
+If this is a change, run `egent-status-change-functions'.  This is the
+setter of `-session-status', so use (setf (-session-status SESSION) STATUS)."
+  (unless (egent--session-p session)
+    (signal 'wrong-type-argument (list 'egent--session session)))
+  (let ((old (-session-status session)))
+    (unless (eq old status)
+      (aset session (cl-struct-slot-offset 'egent--session 'status) status)
+      (-with-session-buffer session
+        (run-hook-with-args 'egent-status-change-functions session old))))
+  status)
+
+(gv-define-setter -session-status (status session)
+  `(-set-status ,session ,status))
 
 (defun -report-failure (session what err)
   "Show a notice in the buffer of SESSION about the failure ERR of WHAT.
@@ -1429,9 +1454,9 @@ In the buffer, if DISCARDED, the input is struck through."
     (let* ((entry (car (-session-queue session)))
            (text (cdr entry)))
       (-dequeue entry session)
-      (setf (-session-status session) 'busy
-            (-session-updated session) (let ((current-time-list nil))
+      (setf (-session-updated session) (let ((current-time-list nil))
                                          (current-time)))
+      (setf (-session-status session) 'busy)
       (-refresh-session-menus session)
       (let ((turn (condition-case err
                       (-session-send-message session text)

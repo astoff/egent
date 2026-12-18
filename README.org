@@ -9,6 +9,9 @@ Egent is an interface to coding agents with a "good, old Emacs" UI
 style.  The vision is to provide a solid and lightweight foundation
 which you can extend using your Elisp chops or an LLM.
 
+#+caption: An Egent session buffer
+[[https://raw.githubusercontent.com/astoff/egent/images/screenshot.png]]
+
 Main features:
 
 - Comint-style buffer for agent interaction.
