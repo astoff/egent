@@ -67,10 +67,12 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (let ((header (-header-line)))
       (should (string-match-p "mode: Default" header))
-      (should (string-match-p "model: Default" header)))
-    ;; Claude Code only tells the id of a new session with the first message.
+      ;; Claude Code only tells the model with the first message.
+      (should-not (string-match-p "model:" header)))
+    ;; The same goes for the id of a new session.
     (should (null (egent--session-id -session)))
     (-send "hello")
+    (should (string-match-p "model: fake-model-1" (-header-line)))
     (should (equal (egent--session-id -session) "fake-claude-session"))
     (should (equal (mapcar #'car (egent--session-commands -session))
                    '("compact" "review")))
@@ -192,6 +194,19 @@ command to put in front of that, as for `:wrapper'."
     ;; The boolean flag of the question must stay a boolean.
     (should (string-match-p "\"multiSelect\": false" (-stderr)))))
 
+(ert-deftest egent-claude-model-from-init ()
+  (-with-claude-session
+    ;; "initialize" does not report the model, so it is unknown at first.
+    (should-not (egent-claude--session-model -session))
+    (-send "hello")
+    ;; The model announced at the start of the first turn is taken.
+    (should (equal (egent-claude--session-model -session) "fake-model-1"))
+    ;; A model we chose ourselves is not overwritten by later turns.
+    (futur-blocking-wait-to-get-result
+     (egent--session-set-options -session '(("model" . "haiku"))) 5)
+    (-send "hello")
+    (should (equal (egent-claude--session-model -session) "haiku"))))
+
 (ert-deftest egent-claude-set-mode-option-title ()
   (-with-claude-session
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "plan"))) 5)
@@ -207,22 +222,34 @@ command to put in front of that, as for `:wrapper'."
     (should (equal (egent--session-title -session) "A new title"))))
 
 (ert-deftest egent-claude-modes-and-thinking ()
-  (-with-claude-session
-    (let ((modes (mapcar #'car (egent-claude--available-modes -session))))
-      (should (member "auto" modes))
-      (should-not (member "bypassPermissions" modes))
-      (should (equal (seq-take modes 3) '("default" "acceptEdits" "plan"))))
-    ;; The thinking display is requested when the session starts.
-    (should (string-match-p "thinking=summarized tokens=None" (-stderr)))
-    ;; A model without auto mode takes the mode away, and leaves it.
-    (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "auto"))) 5)
-    (futur-blocking-wait-to-get-result
-     (egent--session-set-options -session '(("model" . "legacy"))) 5)
-    (should-not (assoc "auto" (egent-claude--available-modes -session)))
-    (-wait (lambda () (equal (egent-claude--session-mode -session) "acceptEdits")))
-    (futur-blocking-wait-to-get-result
-     (egent--session-set-options -session '(("model" . "haiku"))) 5)
-    (should (assoc "auto" (egent-claude--available-modes -session)))))
+  (let* ((egent-logging-level 3)
+         (_ (when (get-buffer "*egent-log*") (kill-buffer "*egent-log*")))
+         (egent-providers
+          `((fake :backend claude
+                  :options (("thinking-display" . "summarized"))
+                  ,@(-fake-properties))))
+         (buffer (egent--new-session 'fake temporary-file-directory))
+         (-session (buffer-local-value 'egent--session buffer)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+          (let ((modes (mapcar #'car (egent-claude--available-modes -session))))
+            (should (member "auto" modes))
+            (should-not (member "bypassPermissions" modes))
+            (should (equal (seq-take modes 3) '("default" "acceptEdits" "plan"))))
+          ;; The thinking display is requested through the provider options.
+          (should (string-match-p "thinking=summarized tokens=None" (-stderr)))
+          ;; A model without auto mode takes the mode away, and leaves it.
+          (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "auto"))) 5)
+          (futur-blocking-wait-to-get-result
+           (egent--session-set-options -session '(("model" . "legacy"))) 5)
+          (should-not (assoc "auto" (egent-claude--available-modes -session)))
+          (-wait (lambda () (equal (egent-claude--session-mode -session) "acceptEdits")))
+          (futur-blocking-wait-to-get-result
+           (egent--session-set-options -session '(("model" . "haiku"))) 5)
+          (should (assoc "auto" (egent-claude--available-modes -session))))
+      (let ((kill-buffer-query-functions nil))
+        (kill-buffer buffer)))))
 
 (ert-deftest egent-claude-allow-bypass ()
   (let* ((egent-providers `((fake :backend claude :allow-bypass t
@@ -238,26 +265,11 @@ command to put in front of that, as for `:wrapper'."
       (let ((kill-buffer-query-functions nil))
         (kill-buffer buffer)))))
 
-(ert-deftest egent-claude-thinking-display-config ()
-  (let* ((egent-logging-level 3)
-         (_ (when (get-buffer "*egent-log*") (kill-buffer "*egent-log*")))
-         (egent-providers `((fake :backend claude ,@(-fake-properties))))
-         (old egent-claude-thinking-display)
-         buffer)
-    ;; Set globally: the session starts in a futur continuation, which
-    ;; doesn't see `let' bindings.
-    (setq egent-claude-thinking-display nil)
-    (unwind-protect
-        (progn
-          (setq buffer (egent--new-session 'fake temporary-file-directory))
-          (with-current-buffer buffer
-            (let ((-session (buffer-local-value 'egent--session buffer)))
-              (-wait (lambda () (eq (egent--session-status -session) 'ready)))
-              (should-not (string-match-p "thinking=" (-stderr))))))
-      (setq egent-claude-thinking-display old)
-      (when buffer
-        (let ((kill-buffer-query-functions nil))
-          (kill-buffer buffer))))))
+(ert-deftest egent-claude-thinking-display-default ()
+  ;; Without a "thinking-display" option, no request is sent.
+  (-with-claude-session
+    (should-not (string-match-p "thinking=" (-stderr)))
+    (should-not (egent-claude--session-thinking-display -session))))
 
 (ert-deftest egent-claude-steer ()
   (-with-claude-session

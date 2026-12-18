@@ -2261,13 +2261,15 @@ The possible values, as in the `options' entry of the result of
             help)))
 
 (defun -setting-choice-name (obj value-id)
-  "Return the display name of VALUE-ID, a value of the setting OBJ."
-  (or (alist-get 'name (alist-get value-id (oref obj choices) nil nil #'equal))
-      value-id))
+  "Return the display name of VALUE-ID, a value of the setting OBJ.
+Return nil if VALUE-ID is nil, that is, if the setting has no value."
+  (or (alist-get 'name (cdr (assoc value-id (oref obj choices))))
+      (and value-id (format "%s" value-id))))
 
 (cl-defmethod transient-format-value ((obj -transient-setting))
-  (propertize (-setting-choice-name obj (oref obj current))
-              'face 'transient-value))
+  (if-let* ((name (-setting-choice-name obj (oref obj current))))
+      (propertize name 'face 'transient-value)
+    "unset"))
 
 (defclass -transient-setting-toggle (-transient-setting) ()
   "Class for settings with two values, which the suffix switches.")
@@ -2324,7 +2326,7 @@ The possible values, as in the `options' entry of the result of
        (let-alist props
          (let ((key (or (cdr (assoc id '(("model" . ?m) ("mode" . ?p))))
                         (car (any (lambda (k) (not (member k taken)))
-                                  `(,(downcase (string-to-char .name))
+                                  `(,(downcase (string-to-char (or .name id)))
                                     ?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9 ?0))))))
            (push key taken)
            (transient-parse-suffix

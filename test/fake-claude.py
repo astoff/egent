@@ -170,7 +170,7 @@ def turn(prompt):
     send({"type": "system", "subtype": "session_state_changed",
           "state": "running", "session_id": SESSION})
     send({"type": "system", "subtype": "init", "session_id": SESSION,
-          "permissionMode": mode})
+          "permissionMode": mode, "model": "fake-model-1"})
     mid = start_message()
     if word == "hello":
         text_block(mid, 0, ["Let me think."], thinking=True)

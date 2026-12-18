@@ -70,19 +70,6 @@
   :group 'egent
   :prefix "egent-claude-")
 
-(defcustom egent-claude-thinking-display 'summarized
-  "How Claude Code reports the model's thinking.
-Recent models omit the text of their thinking by default, which leaves
-only empty thought blocks.  The value `summarized' asks for summaries
-and `highlights' for highlights of the thinking.  The value `omitted'
-asks for no thinking text, and nil sends no request, leaving Claude
-Code's default.  Providers can override this with the
-\"thinking-display\" option in their `:options'."
-  :type '(choice (const :tag "Summaries" summarized)
-                 (const :tag "Highlights" highlights)
-                 (const :tag "Omitted" omitted)
-                 (const :tag "Claude Code's default" nil)))
-
 ;; The modes are those of the Agent SDK's `PermissionMode', and the
 ;; conditions under which to offer them are those of claude-agent-acp
 ;; (`buildAvailableModes' in its session-mode.js).
@@ -499,6 +486,13 @@ These carry the results of tool calls."
   "Handle FRAME, a system message of SESSION."
   (let-alist frame
     (pcase .subtype
+      ;; Claude Code announces the model it uses at the start of a turn;
+      ;; "initialize" does not say.  Once known, the model changes only by
+      ;; our request, which `-set-option' records.
+      ("init"
+       (when (and .model (null (-session-model session)))
+         (setf (-session-model session) .model)
+         (-refresh-modes session)))
       ("status"
        (when .permissionMode
          (setf (-session-mode session) .permissionMode)
@@ -988,13 +982,6 @@ If the current mode is no longer available, switch to the fallback."
                   (lambda (err)
                     (egent--report-failure session "Switching to another mode" err))))))
 
-(defun -initial-model (models)
-  "Return the value of the initial model, given the list of MODELS."
-  (or (alist-get 'value (seq-find (lambda (m)
-                                    (equal (alist-get 'resolvedModel m) "default"))
-                                  models))
-      "default"))
-
 (defun -configure (session)
   "Apply the initial :options of SESSION's provider configuration.
 Return a futur that completes when done."
@@ -1005,26 +992,23 @@ Return a futur that completes when done."
 (cl-defmethod egent--session-start ((session -session))
   (let ((resuming (and (egent--session-id session) t)))
     (-start-process session)
-    (futur-let* ((init <- (-control session "initialize"))
-                 (_ (setf (-session-models session) (append (alist-get 'models init) nil)))
-                 (_ (setf (-session-model session)
-                          (-initial-model (-session-models session))))
-                 (_ (setf (-session-commands session)
-                          (mapcar (lambda (c)
-                                    (let-alist c
-                                      `(,.name (annotation . ,(and (not (length= .argumentHint 0))
-                                                                   .argumentHint))
-                                               (description . ,.description))))
-                                  (alist-get 'commands init))))
-                 (_ (setf (-session-mode session)
-                          (or (alist-get 'current_permission_mode init) "default")))
-                 (_ (egent--refresh-session-menus session))
-                 (_ <- (-set-option
-                        session "thinking-display"
-                        (and egent-claude-thinking-display
-                             (symbol-name egent-claude-thinking-display))))
-                 (_ <- (if resuming (-replay session) (futur-done nil)))
-                 (_ <- (-configure session)))
+    (futur-let*
+        ((init <- (-control session "initialize"))
+         (_ (setf (-session-models session)
+                  (append (alist-get 'models init) nil)))
+         (_ (setf (-session-commands session)
+                  (mapcar (lambda (c)
+                            (let-alist c
+                              `(,.name (annotation
+                                        . ,(unless (length= .argumentHint 0)
+                                             .argumentHint))
+                                       (description . ,.description))))
+                          (alist-get 'commands init))))
+         (_ (setf (-session-mode session)
+                  (alist-get 'current_permission_mode init)))
+         (_ (egent--refresh-session-menus session))
+         (_ <- (if resuming (-replay session) (futur-done nil)))
+         (_ <- (-configure session)))
       t)))
 
 ;;; Saved sessions
@@ -1136,8 +1120,7 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
                   (egent--report-failure session "Interrupting" err)))))
 
 (defun -set-option (session option-id value)
-  "Set the option OPTION-ID of SESSION to VALUE.  Return a futur.
-For the option \"thinking-display\", a nil VALUE sends no request."
+  "Set the option OPTION-ID of SESSION to VALUE.  Return a futur."
   (pcase option-id
     ("mode"
      (futur-let* ((_ <- (-control session "set_permission_mode" :mode value)))
@@ -1149,12 +1132,9 @@ For the option \"thinking-display\", a nil VALUE sends no request."
        (-refresh-modes session)))
     ("thinking-display"
      (setf (-session-thinking-display session) value)
-     (if value
-         ;; With a null token budget, the model decides how much to think.
-         (-control session "set_max_thinking_tokens"
-                   :max_thinking_tokens :null
-                   :thinking_display value)
-       (futur-done nil)))
+     (-control session "set_max_thinking_tokens"
+               :max_thinking_tokens :null
+               :thinking_display value))
     (_ (futur-failed (list 'error (format "Unknown option: %s" option-id))))))
 
 (cl-defmethod egent--session-get-options ((session -session))
@@ -1170,8 +1150,9 @@ For the option \"thinking-display\", a nil VALUE sends no request."
                                   (description . ,.description))))
                     (-session-models session))
             ;; The current model might not be among the reported ones.
-            (unless (seq-find (lambda (m) (equal (alist-get 'value m) model))
-                              (-session-models session))
+            (unless (or (null model)
+                        (seq-find (lambda (m) (equal (alist-get 'value m) model))
+                                  (-session-models session)))
               `((,model (name . ,model)))))))
       ("thinking-display" (name . "Thinking display")
        (description . "How Claude Code reports the model's thinking")
