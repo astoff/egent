@@ -223,7 +223,8 @@ If ID is an existing item id, update that item."
                                         (egent-t3--session-model-options -session)
                                         nil nil #'equal)
                              "low")))
-    (egent-set-model "claude-haiku-5-5")
+    (futur-blocking-wait-to-get-result
+     (egent--session-set-options -session '(("model" . "claude-haiku-5-5"))) 5)
     (-wait (lambda () (string-match-p "model: Haiku" (-header-line))))
     ;; Haiku has no effort option.
     (should-not (egent-t3--session-model-options -session))
@@ -234,7 +235,8 @@ If ID is an existing item id, update that item."
                                                     nil nil #'equal)))
                    "claude-haiku-5-5"))
     ;; Now the thread exists and is configured on the server.
-    (egent-set-model "claude-opus-5-5")
+    (futur-blocking-wait-to-get-result
+     (egent--session-set-options -session '(("model" . "claude-opus-5-5"))) 5)
     (-wait (lambda () (assoc "t3_thread_configure" -t3-calls)))))
 
 (ert-deftest egent-t3-question ()
@@ -255,7 +257,7 @@ If ID is an existing item id, update that item."
   (-with-t3-session
     (-send "slow" t)
     (-wait (lambda () (string-match-p "Working" (buffer-string))))
-    (egent-cancel)
+    (comint-interrupt-subjob)
     (-wait #'-idle-p)
     (should (string-match-p "^Cancelled\\.$" (-visible-text)))))
 

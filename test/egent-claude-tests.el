@@ -148,7 +148,7 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (-send "tool" t)
     (-wait (lambda () egent--pending-elicitations))
-    (egent-cancel)
+    (comint-interrupt-subjob)
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
       (should (string-match-p "Cancelled\\." text))
@@ -158,7 +158,7 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (-send "slow" t)
     (-wait (lambda () (string-match-p "Working" (-visible-text))))
-    (egent-cancel)
+    (comint-interrupt-subjob)
     (-wait #'-idle-p)
     (should (string-match-p "Cancelled\\." (-visible-text)))))
 
@@ -241,16 +241,57 @@ command to put in front of that, as for `:wrapper'."
 (ert-deftest egent-claude-thinking-display-config ()
   (let* ((egent-logging-level 3)
          (_ (when (get-buffer "*egent-log*") (kill-buffer "*egent-log*")))
-         (egent-providers `((fake :backend claude :thinking-display nil
-                                  ,@(-fake-properties))))
-         (buffer (egent--new-session 'fake temporary-file-directory))
-         (-session (buffer-local-value 'egent--session buffer)))
+         (egent-providers `((fake :backend claude ,@(-fake-properties))))
+         (old egent-claude-thinking-display)
+         buffer)
+    ;; Set globally: the session starts in a futur continuation, which
+    ;; doesn't see `let' bindings.
+    (setq egent-claude-thinking-display nil)
     (unwind-protect
-        (with-current-buffer buffer
-          (-wait (lambda () (eq (egent--session-status -session) 'ready)))
-          (should-not (string-match-p "thinking=" (-stderr))))
-      (let ((kill-buffer-query-functions nil))
-        (kill-buffer buffer)))))
+        (progn
+          (setq buffer (egent--new-session 'fake temporary-file-directory))
+          (with-current-buffer buffer
+            (let ((-session (buffer-local-value 'egent--session buffer)))
+              (-wait (lambda () (eq (egent--session-status -session) 'ready)))
+              (should-not (string-match-p "thinking=" (-stderr))))))
+      (setq egent-claude-thinking-display old)
+      (when buffer
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer buffer))))))
+
+(ert-deftest egent-claude-steer ()
+  (-with-claude-session
+    (-send "slow" t)
+    (-wait (lambda () (string-match-p "Working" (buffer-string))))
+    (goto-char (point-max))
+    (insert "now")
+    (egent-send-immediately)
+    ;; The text is sent right away, with priority, and is not queued.
+    (-wait (lambda () (string-match-p "steered=now priority=now" (-stderr))))
+    (should-not (egent--session-queue -session))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)))
+
+(ert-deftest egent-claude-steer-queue ()
+  (-with-claude-session
+    (-send "slow" t)
+    (-wait (lambda () (string-match-p "Working" (buffer-string))))
+    (-send "one" t)
+    (-send "two" t)
+    (should (= 2 (length (egent--session-queue -session))))
+    ;; With point on a prompt, send only that one.
+    (goto-char (car (nth 1 (egent--session-queue -session))))
+    (egent-clear-queue t)
+    (-wait (lambda () (string-match-p "steered=two" (-stderr))))
+    (should-not (string-match-p "steered=one" (-stderr)))
+    (should (equal (mapcar #'cdr (egent--session-queue -session)) '("one")))
+    ;; At the prompt, send the rest.
+    (goto-char (point-max))
+    (egent-clear-queue t)
+    (-wait (lambda () (string-match-p "steered=one" (-stderr))))
+    (should-not (egent--session-queue -session))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)))
 
 (ert-deftest egent-claude-queue ()
   (-with-claude-session

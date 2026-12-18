@@ -66,8 +66,6 @@ The main entry points of this package are:
 The session buffer is a comint buffer.  The following additional
 commands are available:
 
-- =egent-cancel= (=C-c C-c=): Interrupt the agent and discard queued
-  prompts.
 - =egent-session-settings= (=C-c C-s=): Show the settings menu (model,
   permissions mode, etc.).
 - =egent-rename-session= (=C-c C-r=): Change the title of the session.
@@ -76,6 +74,18 @@ commands are available:
 - =egent-answer= (=C-c C-a=): Answer a pending permission request or
   question, using the minibuffer.  (Alternatively, you can simply use
   completion at point, =C-M-i=.)
+- =egent-send-immediately= (=C-c RET=): Send the current prompt right
+  away (steering).
+- =egent-clear-queue= (=C-c C-u=): Remove any queued prompts from the
+  queue, optionally sending them now as steering messages.
+
+The following standard comint commands have a special behavior:
+
+- =comint-send-input= (=RET=): Send the current prompt to the agent if
+  it is idle, or enqueue it for after the turn end if the agent is
+  working.
+- =comint-interrupt-subjob= (=C-c C-c=): Interrupt the agent and
+  discard queued prompts.
 
 Typing =/= at the beginning of the prompt starts completing a slash
 command offered by the agent.  Similarly, the prefix =@= introduces

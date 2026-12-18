@@ -219,7 +219,11 @@ def turn(prompt):
             msg = read()
             if msg is None:
                 sys.exit(0)
-            if handle_control(msg) == "interrupt":
+            if msg["type"] == "user":
+                sys.stderr.write("steered=%s priority=%s\n"
+                                 % (msg["message"]["content"],
+                                    msg.get("priority")))
+            elif handle_control(msg) == "interrupt":
                 result("error_during_execution", True)
                 return
     elif word == "fail":

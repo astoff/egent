@@ -185,7 +185,7 @@ This handles the constructs of `egent--header-line-format', since
   (-with-session
     (-send "tool" t)
     (-wait (lambda () egent--pending-elicitations))
-    (egent-cancel)
+    (comint-interrupt-subjob)
     (-wait #'-idle-p)
     (let ((text (-visible-text)))
       (should (string-match-p "Choice: cancelled" text))
@@ -280,7 +280,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
     (-send "slow" t)
     (-wait (lambda () (string-match-p "Working\\.\\.\\." (buffer-string))))
     (should (equal (egent--mode-line-process) ":Working"))
-    (egent-cancel)
+    (comint-interrupt-subjob)
     (-wait #'-idle-p)
     (should (string-match-p "^Cancelled\\.$" (-visible-text)))
     (should (equal (egent--mode-line-process) ""))))
@@ -301,6 +301,131 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
     (let ((text (-visible-text)))
       (should (string-match-p "Echo: first\\(.\\|\n\\)*Echo: second" text)))))
 
+(defun -slow ()
+  "Start a turn that lasts until it is interrupted."
+  (-send "slow" t)
+  (-wait (lambda () (string-match-p "Working\\.\\.\\." (buffer-string)))))
+
+(defun -cancelled-input-p (position)
+  "Return non-nil if the input at POSITION shows as removed from the queue."
+  (let ((face (get-text-property position 'face)))
+    (memq 'egent-cancelled-input (ensure-list face))))
+
+(ert-deftest egent-queued-entries ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (-send "two" t)
+    (should (equal (mapcar #'cdr (egent--session-queue -session)) '("one" "two")))
+    (pcase-let ((`((,m1 . ,_) (,m2 . ,_)) (egent--session-queue -session)))
+      (should (equal (buffer-substring-no-properties m1 (+ m1 3)) "one"))
+      (should (equal (buffer-substring-no-properties m2 (+ m2 3)) "two"))
+      ;; Anywhere in the input finds the entry, but not elsewhere.
+      (goto-char m2)
+      (should (eq (egent--queued-entry-at-point)
+                  (cadr (egent--session-queue -session))))
+      (goto-char (+ m1 2))
+      (should (eq (egent--queued-entry-at-point)
+                  (car (egent--session-queue -session))))
+      (goto-char (point-max))
+      (should-not (egent--queued-entry-at-point)))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)))
+
+(ert-deftest egent-clear-queue-entry ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (-send "two" t)
+    (let ((m1 (car (nth 0 (egent--session-queue -session))))
+          (m2 (car (nth 1 (egent--session-queue -session)))))
+      (goto-char (1+ m1))
+      (egent-clear-queue)
+      (should (equal (mapcar #'cdr (egent--session-queue -session)) '("two")))
+      (should (-cancelled-input-p m1))
+      (should-not (-cancelled-input-p m2)))
+    ;; The other prompt still runs.
+    (egent--session-cancel -session)
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should-not (string-match-p "Echo: one" text))
+      (should (string-match-p "Echo: two" text)))))
+
+(ert-deftest egent-clear-queue-all ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (-send "two" t)
+    (let ((m1 (car (nth 0 (egent--session-queue -session))))
+          (m2 (car (nth 1 (egent--session-queue -session)))))
+      (goto-char (point-max))
+      (egent-clear-queue)
+      (should-not (egent--session-queue -session))
+      (should (-cancelled-input-p m1))
+      (should (-cancelled-input-p m2)))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)
+    (should-not (string-match-p "Echo:" (-visible-text)))))
+
+(ert-deftest egent-clear-queue-elsewhere ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (goto-char (point-min))
+    (should-error (egent-clear-queue) :type 'user-error)
+    (should (equal (mapcar #'cdr (egent--session-queue -session)) '("one")))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)))
+
+(ert-deftest egent-interrupt-discards-queue ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (let ((m (car (car (egent--session-queue -session)))))
+      (comint-interrupt-subjob)
+      (-wait #'-idle-p)
+      (should (-cancelled-input-p m))
+      (goto-char m)
+      (should-not (egent--queued-entry-at-point)))))
+
+(ert-deftest egent-steering-unsupported ()
+  (-with-session
+    (-slow)
+    ;; ACP does not support steering, so this signals an error and
+    ;; sends nothing.
+    (goto-char (point-max))
+    (insert "now")
+    (should-error (egent-send-immediately) :type 'user-error)
+    (should-not (egent--session-queue -session))
+    ;; Same with queued prompts.
+    (-send "one" t)
+    (goto-char (point-max))
+    (should-error (egent-clear-queue t) :type 'user-error)
+    (should (equal (mapcar #'cdr (egent--session-queue -session)) '("one")))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)
+    (should-not (string-match-p "Echo:" (-visible-text)))))
+
+(ert-deftest egent-send-immediately-idle ()
+  (-with-session
+    ;; Nothing to steer, so this is a normal prompt.
+    (goto-char (point-max))
+    (insert "now")
+    (egent-send-immediately)
+    (-wait #'-idle-p)
+    (should (string-match-p "Echo: now" (-visible-text)))))
+
+(ert-deftest egent-send-immediately-option ()
+  (-with-session
+    (-slow)
+    (let ((egent-send-immediately t))
+      (goto-char (point-max))
+      (insert "now")
+      (should-error (comint-send-input) :type 'user-error))
+    (should-not (egent--session-queue -session))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)))
+
 (ert-deftest egent-options ()
   (-with-session
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("model" . "smart"))) 5)
@@ -311,8 +436,8 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
 (ert-deftest egent-initial-config ()
   (let* ((egent-providers `((fake :backend acp
                              :command ("python3" ,-agent-script)
-                             :mode "code"
-                             :options (("model" . "smart")))))
+                             :options (("mode" . "code")
+                                       ("model" . "smart")))))
          (buffer (egent--new-session 'fake temporary-file-directory))
          (-session (buffer-local-value 'egent--session buffer)))
     (unwind-protect

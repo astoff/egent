@@ -988,8 +988,8 @@ If the current mode is no longer available, switch to the fallback."
                   (lambda (err)
                     (egent--report-failure session "Switching to another mode" err))))))
 
-(defun -initial-model (session models)
-  "Return the value of the initial model of SESSION, given the list of MODELS."
+(defun -initial-model (models)
+  "Return the value of the initial model, given the list of MODELS."
   (or (alist-get 'value (seq-find (lambda (m)
                                     (equal (alist-get 'resolvedModel m) "default"))
                                   models))
@@ -1008,7 +1008,7 @@ Return a futur that completes when done."
     (futur-let* ((init <- (-control session "initialize"))
                  (_ (setf (-session-models session) (append (alist-get 'models init) nil)))
                  (_ (setf (-session-model session)
-                          (-initial-model session (-session-models session))))
+                          (-initial-model (-session-models session))))
                  (_ (setf (-session-commands session)
                           (mapcar (lambda (c)
                                     (let-alist c
@@ -1112,16 +1112,20 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
 ;;; Backend protocol
 
 (cl-defmethod egent--session-send-message ((session -session) text)
-  (futur-new
-   (lambda (futur)
-     (setf (-session-turn-futur session) futur
-           (-session-cancelling session) nil)
-     (condition-case err
-         (-send session `((type . "user")
-                          (message . ((role . "user") (content . ,text)))))
-       (t (setf (-session-turn-futur session) nil)
-          (futur-deliver-failure futur err)))
-     nil)))
+  (if (egent--session-turn session)
+      (-send session `((type . "user")
+                       (priority . "now")
+                       (message (role . "user") (content . ,text))))
+    (futur-new
+     (lambda (futur)
+       (setf (-session-turn-futur session) futur
+             (-session-cancelling session) nil)
+       (condition-case err
+           (-send session `((type . "user")
+                            (message (role . "user") (content . ,text))))
+         (t (setf (-session-turn-futur session) nil)
+            (futur-deliver-failure futur err)))
+       nil))))
 
 (cl-defmethod egent--session-cancel ((session -session))
   (when (-session-turn-futur session)

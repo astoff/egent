@@ -220,6 +220,17 @@ for `markdown' and `markdown-inline'.  Messages are shown as plain text
 if the grammars are missing."
   :type 'boolean)
 
+(defcustom egent-send-immediately nil
+  "How to proceed when a prompt is entered while the agent is busy.
+
+If nil, enqueue the prompt and submit it once the agent finishes the
+current turn.  Otherwise, steer the agent, i.e., send the prompt
+immediately.
+
+Set this variable to change the default behavior, or use the command
+`egent-send-immediately' to steer the agent just once."
+  :type 'boolean)
+
 (defgroup egent-faces nil
   "Faces used by Egent."
   :group 'egent)
@@ -238,6 +249,10 @@ if the grammars are missing."
 
 (defface egent-question '((t :inherit warning))
   "Face for the headings of questions and permission requests.")
+
+(defface egent-cancelled-input
+  '((t :inherit comint-highlight-input :strike-through t))
+  "Face for input that was removed from the queue without being sent.")
 
 (defgroup egent-icons nil
   "Icons used by Egent."
@@ -443,7 +458,12 @@ session is ready for prompts.")
 (cl-defgeneric -session-send-message (session text)
   "Send the prompt TEXT, a string, to SESSION, starting a prompt turn.
 Return a futur that completes when the turn ends, with the stop reason
-as value, a string such as \"end_turn\" or \"cancelled\".")
+as value, a string such as \"end_turn\" or \"cancelled\".
+
+If a turn is already running, that is, if `egent--session-turn' is
+non-nil, steer the agent by sending TEXT right away, without waiting for
+the turn to end, and return nil.  Backends that cannot do this signal a
+`user-error'.  Queueing is up to the caller.")
 
 (cl-defgeneric -session-cancel (session)
   "Ask the agent of SESSION to cancel the current prompt turn.
@@ -1379,19 +1399,36 @@ prompt, as when it was given with a button or `egent-answer'."
 
 ;;; Prompt turns
 
-(defun -submit (session text)
-  "Send the prompt TEXT to SESSION, or queue it if the agent is busy."
-  (unless (-session-live-p session)
-    (user-error "The session has terminated"))
-  (setf (-session-queue session)
-        (append (-session-queue session) (list text)))
-  (-next-prompt session))
+;; The queue of a session has entries of the form (MARKER . TEXT).
+;; Queued prompts stay in the buffer as typed input, and MARKER is the
+;; start of that input, which is how we find the entry at point.
+
+(defun -queued-entry-at-point ()
+  "Return the queue entry whose input in the buffer includes point, or nil.
+The input is the field after the prompt."
+  (let ((start (field-beginning)))
+    (car (any (lambda (entry) (and (car entry) (= (car entry) start)))
+              (-session-queue -session)))))
+
+(defun -dequeue (entry session &optional discarded)
+  "Remove ENTRY from the queue of SESSION.
+In the buffer, if DISCARDED, the input is struck through."
+  (setf (-session-queue session) (delq entry (-session-queue session)))
+  (when-let* ((marker (car entry))
+              (buffer (marker-buffer marker)))
+    (when discarded
+      (with-current-buffer buffer
+        (with-silent-modifications
+          (add-face-text-property marker (field-end marker)
+                                  'egent-cancelled-input))))))
 
 (defun -next-prompt (session)
   "Start a prompt turn of SESSION with a queued prompt, if possible."
   (when (and (eq (-session-status session) 'ready)
              (-session-queue session))
-    (let ((text (pop (-session-queue session))))
+    (let* ((entry (car (-session-queue session)))
+           (text (cdr entry)))
+      (-dequeue entry session)
       (setf (-session-status session) 'busy
             (-session-updated session) (let ((current-time-list nil))
                                          (current-time)))
@@ -1518,6 +1555,7 @@ the previous prompts."
 BLOCK is a pending permission request or question.  For a permission
 request, TEXT must be the name of an option, ignoring case.
 Return nil if TEXT is not a valid answer."
+  (setq text (string-trim text))
   (let-alist (-block-data block)
     (pcase (-block-type block)
       ('question (if .multiple (split-string text "[ \t]*,[ \t]*" t) text))
@@ -1539,11 +1577,22 @@ instead."
       (insert (propertize "\n" 'field 'output))))
   (-insert-prompt)
   (goto-char (point-max))
-  (let* ((text (string-trim input))
-         (block (car -pending-elicitations))
-         (answer (and block (-typed-answer block text))))
-    (cond ((string-empty-p text))
-          ((not block) (-submit -session (string-trim-right input)))
+  (let* ((block (car -pending-elicitations))
+         (answer (and block (-typed-answer block input))))
+    (cond ((string-blank-p input) nil)
+          ((not block)
+           (unless (-session-live-p -session)
+             (user-error "The session has terminated"))
+           (let ((text (string-trim-right input)))
+             ;; With `egent-send-immediately', steer the agent; this
+             ;; signals a `user-error' if the backend can't do that.
+             (if (and egent-send-immediately (-session-turn -session))
+                 (-session-send-message -session text)
+               (setf (-session-queue -session)
+                     (append (-session-queue -session)
+                             (list (cons (copy-marker comint-last-input-start)
+                                         text))))
+               (-next-prompt -session))))
           (answer (-resolve-elicitation block answer))
           (t (-notice -session
                       (format "Answer one of: %s"
@@ -1712,14 +1761,15 @@ To be used as :filter property of a menu item."
 
 (defvar-keymap egent-session-mode-map
   :doc "Keymap for `egent-session-mode'."
-  "S-<return>" #'newline
   "/" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
   "@" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
-  "C-c C-c" #'egent-cancel
   "C-c C-a" #'egent-answer
-  "C-c C-s" #'egent-session-settings
+  "C-c C-d" #'egent-quit
+  "C-c RET" #'egent-send-immediately
   "C-c C-r" #'egent-rename-session
-  "C-c C-d" #'egent-quit)
+  "C-c C-s" #'egent-session-settings
+  "C-c C-u" #'egent-clear-queue
+  "S-<return>" #'newline)
 
 (define-derived-mode egent-session-mode comint-mode "Egent"
   "Major mode for conversing with a coding agent.
@@ -1745,6 +1795,7 @@ it instead.
   (set-marker-insertion-type -output-marker t)
   (add-to-invisibility-spec '(egent-hidden . t))
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
+  (add-hook 'interrupt-process-functions #'-interrupt-process -90 t)
   (setq-local indent-line-function #'ignore)
   (setq-local filter-buffer-substring-function #'-filter-buffer-substring)
   ;; Font lock never fontifies session buffers, since it would remove the
@@ -2067,19 +2118,54 @@ TEMPLATE is a function called with SESSION, or a string for
         (buffer-local-value '-session buffer))
       (user-error "No session here")))
 
-(defun egent-cancel ()
-  "Cancel the current prompt turn and discard queued prompts."
-  (interactive nil egent-session-mode)
+(defun -interrupt-process (&rest _)
+  "Cancel the current prompt turn and discard queued prompts.
+Runs from `interrupt-process-functions' in session buffers, which makes
+\\[comint-interrupt-subjob] work as expected.  Always return non-nil, to
+prevent the default function from signaling the dummy process."
   (let ((session (-current-session)))
     (when-let* ((queue (-session-queue session)))
-      (setf (-session-queue session) nil)
+      (dolist (entry queue)
+        (-dequeue entry session t))
       (message "Discarded %s queued prompt%s" (length queue)
                (if (length= queue 1) "" "s")))
     (if (not (-session-turn session))
         (message "No prompt turn to cancel")
       (-with-session-buffer session (-cancel-elicitations))
       (-session-cancel session))
+    (-refresh-session-menus session)
+    t))
+
+(defun egent-clear-queue (&optional arg)
+  "Remove queued prompts from the queue.
+At the prompt, clear the whole queue.  With point on a queued prompt,
+remove just that one.  With a prefix argument, send the prompts to the
+agent right away, as steering prompts."
+  (interactive "P" egent-session-mode)
+  (let* ((session (-current-session))
+         (entry (-queued-entry-at-point))
+         (queue (cond
+                 (entry (list entry))
+                 ((>= (point) (process-mark (get-buffer-process
+                                             (current-buffer))))
+                  (copy-sequence (-session-queue session)))
+                 (t (user-error
+                     "Point is neither at the prompt nor on a queued prompt")))))
+    (dolist (entry queue)
+      (when arg ; Send first, so that the queue is intact if that fails.
+        (-session-send-message session (cdr entry)))
+      (-dequeue entry session (not arg)))
+    (message "%s %s queued prompt%s" (if arg "Sent" "Discarded")
+             (length queue) (if (length= queue 1) "" "s"))
     (-refresh-session-menus session)))
+
+(defun egent-send-immediately ()
+  "Steer the agent by sending a prompt right away.
+Like `comint-send-input', but does not wait for the current turn to end.
+Signal an error if the backend does not support steering."
+  (interactive nil egent-session-mode)
+  (let ((egent-send-immediately t))
+    (comint-send-input)))
 
 (defun egent-answer ()
   "Answer the oldest pending permission request or question of the session."

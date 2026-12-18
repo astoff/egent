@@ -526,6 +526,8 @@ futur of the response."
     sessions))
 
 (cl-defmethod egent--session-send-message ((session -session) text)
+  (when (egent--session-turn session)
+    (user-error "This backend does not support steering"))
   (futur-let* ((result <- (-request
                            session "session/prompt"
                            `((sessionId . ,(egent--session-id session))

@@ -1056,6 +1056,8 @@ Return a futur."
     nil))
 
 (cl-defmethod egent--session-send-message ((session -session) text)
+  (when (egent--session-turn session)
+    (user-error "This backend does not support steering"))
   (setf (-session-run session) nil)
   (push text (-session-sent session))
   (futur-let* ((_ <- (if (egent--session-id session)
