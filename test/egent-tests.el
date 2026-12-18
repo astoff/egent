@@ -311,6 +311,31 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
   (let ((face (get-text-property position 'face)))
     (memq 'egent-cancelled-input (ensure-list face))))
 
+(defun -input-face-p (face position)
+  "Return non-nil if FACE is applied to the text at POSITION."
+  (memq face (ensure-list (get-text-property position 'face))))
+
+(ert-deftest egent-queued-input-face ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (-send "two" t)
+    (let ((m1 (car (nth 0 (egent--session-queue -session))))
+          (m2 (car (nth 1 (egent--session-queue -session)))))
+      (should (-input-face-p 'egent-queued-input m1))
+      (should (-input-face-p 'egent-queued-input (+ m1 2)))
+      (should-not (-input-face-p 'egent-queued-input (+ m1 3)))
+      (should (-input-face-p 'egent-queued-input m2))
+      ;; Discarded: queued face replaced by the cancelled one.
+      (goto-char m1)
+      (egent-clear-queue)
+      (should-not (-input-face-p 'egent-queued-input m1))
+      (should (-cancelled-input-p m1))
+      ;; Sent: the face is gone.
+      (egent--session-cancel -session)
+      (-wait #'-idle-p)
+      (should-not (-input-face-p 'egent-queued-input m2)))))
+
 (ert-deftest egent-queued-entries ()
   (-with-session
     (-slow)

@@ -259,8 +259,11 @@ Set this variable to change the default behavior, or use the command
   "Face for the headings of questions and permission requests.")
 
 (defface egent-cancelled-input
-  '((t :inherit comint-highlight-input :strike-through t))
+  '((t :strike-through t :inherit comint-highlight-input))
   "Face for input that was removed from the queue without being sent.")
+
+(defface egent-queued-input '((t :inherit (italic comint-highlight-input)))
+  "Face for input of prompts waiting in the queue.")
 
 (defgroup egent-icons nil
   "Icons used by Egent."
@@ -1441,11 +1444,12 @@ In the buffer, if DISCARDED, the input is struck through."
   (setf (-session-queue session) (delq entry (-session-queue session)))
   (when-let* ((marker (car entry))
               (buffer (marker-buffer marker)))
-    (when discarded
-      (with-current-buffer buffer
-        (with-silent-modifications
-          (add-face-text-property marker (field-end marker)
-                                  'egent-cancelled-input))))))
+    (with-current-buffer buffer
+      (with-silent-modifications
+        (let ((end (field-end marker)))
+          (remove-text-properties marker end '(face nil))
+          (when discarded
+            (add-face-text-property marker end 'egent-cancelled-input)))))))
 
 (defun -next-prompt (session)
   "Start a prompt turn of SESSION with a queued prompt, if possible."
@@ -1593,38 +1597,43 @@ Return nil if TEXT is not a valid answer."
 This is the `comint-input-sender' of `egent-session-mode'.  If a
 permission request or question is pending, INPUT answers the oldest one
 instead."
-  (let ((inhibit-read-only t))
-    (-abbreviate-prompt comint-last-input-start (1- comint-last-input-end))
+  (unless (-session-live-p -session)
+    (user-error "The session has terminated"))
+  (let* ((inhibit-read-only t)
+         (start comint-last-input-start)
+         (end (field-end start))
+         (block (car -pending-elicitations)))
+    (-abbreviate-prompt start end)
     ;; Comint has inserted a newline after the input; make that a
     ;; blank line before the new prompt.
     (save-excursion
       (goto-char (point-max))
-      (insert (propertize "\n" 'field 'output))))
-  (-insert-prompt)
-  (goto-char (point-max))
-  (let* ((block (car -pending-elicitations))
-         (answer (and block (-typed-answer block input))))
+      (insert (propertize "\n" 'field 'output)))
+    (-insert-prompt)
+    (goto-char (point-max))
     (cond ((string-blank-p input) nil)
-          ((not block)
-           (unless (-session-live-p -session)
-             (user-error "The session has terminated"))
+          (block
+           (if-let* ((answer (-typed-answer block input)))
+               (-resolve-elicitation block answer)
+             (-notice
+              -session
+              (format "Answer one of: %s"
+                      (mapconcat (lambda (o) (alist-get 'name o))
+                                 (alist-get 'options (-block-data block))
+                                 ", "))
+              'egent-error)))
+          (t
            (let ((text (string-trim-right input)))
              ;; With `egent-send-immediately', steer the agent; this
              ;; signals a `user-error' if the backend can't do that.
              (if (and egent-send-immediately (-session-turn -session))
                  (-session-send-message -session text)
+               (with-silent-modifications
+                 (put-text-property start end 'face 'egent-queued-input))
                (setf (-session-queue -session)
                      (append (-session-queue -session)
-                             (list (cons (copy-marker comint-last-input-start)
-                                         text))))
-               (-next-prompt -session))))
-          (answer (-resolve-elicitation block answer))
-          (t (-notice -session
-                      (format "Answer one of: %s"
-                              (mapconcat (lambda (o) (alist-get 'name o))
-                                         (alist-get 'options (-block-data block))
-                                         ", "))
-                      'egent-error)))))
+                             (list (cons (copy-marker start) text))))
+               (-next-prompt -session)))))))
 
 (defun -old-input ()
   "Return the old input on the current line, for `comint-send-input'.
