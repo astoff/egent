@@ -158,12 +158,12 @@ FUTUR is a futur of a `-connection'.")
     (setq -state (with-temp-buffer
                       (insert-file-contents egent-t3-state-file)
                       (read (current-buffer)))))
-  (plist-get (alist-get egent-t3-url -state nil nil #'equal) prop))
+  (plist-get (cdr (assoc egent-t3-url -state)) prop))
 
 (defun -state-put (prop value)
   "Set PROP of the saved state for `egent-t3-url' to VALUE, and save it."
   (setf (alist-get egent-t3-url -state nil nil #'equal)
-        (plist-put (alist-get egent-t3-url -state nil nil #'equal)
+        (plist-put (cdr (assoc egent-t3-url -state))
                    prop value))
   (when egent-t3-state-file
     (with-file-modes #o600
@@ -499,8 +499,7 @@ Return a futur of the result."
     (futur-let*
         ((messages <- (-post conn `((jsonrpc . "2.0") (id . ,id)
                                     (method . ,method) (params . ,params))))
-         (reply (seq-find (lambda (m) (equal (alist-get 'id m) id))
-                          messages)))
+         (reply (car (any (lambda (m) (equal (alist-get 'id m) id)) messages))))
       (cond
        ((not reply) (error "No response from the server"))
        ((alist-get 'error reply)
@@ -571,12 +570,6 @@ MCP session, connect again and retry once, unless RETRIED."
                   (_ (futur-failed err))))
     (-tool-result result)))
 
-;;; Utilities
-
-(defun -list (value)
-  "Return VALUE, a parsed JSON array or nil, as a list."
-  (append value nil))
-
 ;;; Config options
 
 (defun -providers (session)
@@ -588,9 +581,9 @@ MCP session, connect again and retry once, unless RETRIED."
 
 (defun -instance-spec (session)
   "Return the description of the selected provider instance of SESSION."
-  (seq-find (lambda (p) (equal (alist-get 'providerInstanceId p)
+  (car (any (lambda (p) (equal (alist-get 'providerInstanceId p)
                                (-session-instance session)))
-            (-providers session)))
+            (-providers session))))
 
 (defun -model-spec (session)
   "Return the description of the selected model of SESSION, if known."
@@ -630,7 +623,7 @@ MCP session, connect again and retry once, unless RETRIED."
              (when-let* ((spec (seq-find (lambda (o)
                                            (equal (alist-get 'id o) (car cell)))
                                          specs)))
-               (member (cdr cell) (-list (alist-get 'values spec)))))
+               (seq-contains-p (alist-get 'values spec) (cdr cell))))
            (-session-model-options session)))))
 
 (defun -apply-option (session id value)
@@ -743,7 +736,7 @@ Return a futur."
   "Display the timeline ITEMS of SESSION that are new or changed.
 Advance the position of SESSION past the items in final form."
   (let ((settled t))
-    (dolist (item items)
+    (seq-doseq (item items)
       (let ((id (alist-get 'itemId item))
             (state (-item-state item)))
         (unless (equal state (gethash id (-session-items session)))
@@ -764,7 +757,7 @@ Return a futur of the thread's last read state, an alist with keys
                                        (maxCharsPerItem . 20000)
                                        (afterPosition
                                         . ,(-session-position session)))))
-                 (items (-list (alist-get 'items value))))
+                 (items (alist-get 'items value)))
       (egent--with-session-buffer session
         (-show-items session items))
       (let ((title (alist-get 'title (alist-get 'thread value))))
@@ -789,7 +782,7 @@ Return a futur of the answer."
                                 . ,(mapcar (lambda (o)
                                              `((name . ,(alist-get 'label o))
                                                (description . ,(alist-get 'description o))))
-                                           (-list (alist-get 'options question))))
+                                           (alist-get 'options question)))
                                (multiple . ,multiple)))))
       (unless answer
         (error "Question not answered"))
@@ -802,15 +795,15 @@ Return a futur."
       ((thread (egent--session-id session))
        (pending <- (-call "t3_pending_request"
                           `((action . "list") (threadId . ,thread)))))
-    (named-let next ((ids (-list (alist-get 'requestIds pending))))
+    (named-let next ((ids (append (alist-get 'requestIds pending) nil)))
       (when ids
         (futur-let*
             ((request <- (-call "t3_pending_request"
                                 `((action . "read") (threadId . ,thread)
                                   (requestId . ,(car ids)))))
              (answers (make-hash-table :test #'equal))
-             (_ <- (named-let ask ((questions (-list
-                                               (alist-get 'questions request))))
+             (_ <- (named-let ask ((questions (append (alist-get 'questions request)
+                                                      nil)))
                      (when questions
                        (futur-let* ((answer <- (-ask session
                                                      (car questions))))
@@ -896,7 +889,7 @@ Return a futur of the stop reason."
   (futur-let* ((value <- (-call "t3_project_list" '((limit . 100)))))
     (seq-remove (lambda (p) (or (alist-get 'archivedAt p)
                                 (alist-get 'deletedAt p)))
-                (-list (alist-get 'projects value)))))
+                (alist-get 'projects value))))
 
 (defun -project-of (directory projects)
   "Return the innermost project among PROJECTS containing DIRECTORY."
@@ -939,7 +932,7 @@ If PROJECT-ID is nil, return the threads of all projects."
                                              `((projectId . ,project-id))
                                            '((allProjects . t)))
                                        (cursor . ,cursor) (limit . 100))))
-                 (threads (append threads (-list (alist-get 'threads value)))))
+                 (threads (append threads (alist-get 'threads value) nil)))
       (if-let* ((next (alist-get 'nextCursor value)))
           (page next threads)
         threads))))
@@ -970,10 +963,10 @@ If PROJECT-ID is nil, return the threads of all projects."
               `((id . ,(alist-get 'threadId thread))
                 (title . ,(alist-get 'title thread))
                 (directory
-                 . ,(alist-get 'workspaceRoot (seq-find (lambda (p)
-                                           (equal (alist-get 'id p)
-                                                  (alist-get 'projectId thread)))
-                                         projects)))
+                 . ,(alist-get 'workspaceRoot (car (any (lambda (p)
+                                                          (equal (alist-get 'id p)
+                                                                 (alist-get 'projectId thread)))
+                                                        projects))))
                 (updated . ,(alist-get 'updatedAt thread))))
             threads)))
 (defun -initial-selection (session)
@@ -982,8 +975,8 @@ If PROJECT-ID is nil, return the threads of all projects."
          (caps (-session-capabilities session))
          (providers (-providers session))
          (find (lambda (id)
-                 (seq-find (lambda (p) (equal (alist-get 'providerInstanceId p) id))
-                           providers)))
+                 (car (any (lambda (p) (equal (alist-get 'providerInstanceId p) id))
+                           providers))))
          (instance (or (plist-get config :provider)
                        (and (funcall find (alist-get 'inheritedProviderInstanceId caps))
                             (alist-get 'inheritedProviderInstanceId caps))
@@ -1118,20 +1111,21 @@ Return a futur."
                                        (or (alist-get 'default o)
                                            (seq-first (alist-get 'values o)))))
                           (mapcar (lambda (v) `(,(-value-id v) (name . ,(-value-name v))))
-                                  (-list (alist-get 'values o))))))
+                                  (alist-get 'values o)))))
              (alist-get 'options (-model-spec session)))
      ;; These can't change once the thread exists.
      (unless started
        (list (funcall setting "runtimeMode" "Runtime mode"
                       (or (-session-runtime-mode session) "default")
                       (cons '("default" (name . "Server default"))
-                            (mapcan
-                             (lambda (m)
-                               (when (member (car m)
-                                             (or (-list (alist-get 'runtimeModes (-instance-spec session)))
-                                                 (mapcar #'car -runtime-modes)))
-                                 (list `(,(car m) (name . ,(cdr m))))))
-                             -runtime-modes)))
+                            (let ((available (alist-get 'runtimeModes
+                                                        (-instance-spec session))))
+                              (mapcan
+                               (lambda (m)
+                                 (when (or (seq-empty-p available)
+                                           (seq-contains-p available (car m)))
+                                   (list `(,(car m) (name . ,(cdr m))))))
+                               -runtime-modes))))
              (funcall setting "mode" "Interaction mode"
                       (or (-session-interaction-mode session) "default")
                       (mapcar (pcase-lambda (`(,id ,name ,description))
@@ -1152,7 +1146,7 @@ Return a futur."
                 (if-let* ((spec (seq-find (lambda (o) (equal (alist-get 'id o) id))
                                           specs)))
                     (seq-find (lambda (v) (equal (-value-id v) value))
-                              (-list (alist-get 'values spec))
+                              (alist-get 'values spec)
                               value)
                   value)))))
         (futur-let* ((_ <- (-configure session)))

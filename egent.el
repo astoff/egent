@@ -123,12 +123,11 @@ for some agents."
                               `("uvx" ,.distribution.uvx.package
                                 ,@.distribution.uvx.args))
                              ((when-let* ((_ (stringp prefix))
-                                          (entry (seq-find
-                                                  (lambda (it)
-                                                    (string-prefix-p
-                                                     prefix
-                                                     (symbol-name (car it))))
-                                                  .distribution.binary)))
+                                          (entry (car (any (lambda (it)
+                                                             (string-prefix-p
+                                                              prefix
+                                                              (symbol-name (car it))))
+                                                           .distribution.binary))))
                                 ;; Assume the binary is installed on PATH.
                                 (cons (file-name-nondirectory
                                        (alist-get 'cmd (cdr entry)))
@@ -1542,11 +1541,8 @@ Signal an error if the visiting buffer has unsaved changes."
 (defun -prompt-string ()
   "Return the prompt, with the properties of a comint prompt."
   (propertize (-format-session egent-prompt-format -session)
-              'egent-prompt t
-              'field 'output
-              'read-only t
-              'rear-nonsticky t
-              'front-sticky '(read-only)))
+              'egent-prompt t 'field 'output 'read-only t
+              'rear-nonsticky t 'front-sticky '(read-only)))
 
 (defun -update-prompt ()
   "Compute the prompt of the current buffer and replace the current one."
@@ -1718,11 +1714,9 @@ This intended as a member of `completion-at-point-functions'."
   "Return the display name of the current value of setting ID of SESSION.
 Return nil if SESSION has no such setting."
   (unless (eq (-session-status session) 'starting)
-    (when-let* ((setting (alist-get id (-session-get-options session)
-                                    nil nil #'equal)))
+    (when-let* ((setting (cdr (assoc id (-session-get-options session)))))
       (let ((value (alist-get 'value setting)))
-        (or (alist-get 'name (alist-get value (alist-get 'options setting)
-                                        nil nil #'equal))
+        (or (alist-get 'name (cdr (assoc value (alist-get 'options setting))))
             value)))))
 
 (defvar -header-line-separator " · ")
@@ -2074,10 +2068,10 @@ prefix argument, also ask for a directory."
   (let* ((directory (file-name-as-directory (expand-file-name directory)))
          (name (unless (length= name 0) name))
          (saved (when name
-                   (seq-find (lambda (saved)
+                   (car (any (lambda (saved)
                                (or (equal name (alist-get 'id saved))
                                    (equal name (alist-get 'title saved))))
-                             (-saved-sessions provider directory))))
+                             (-saved-sessions provider directory)))))
          (open (when saved
                  (-session-menu-entry-buffer
                   (cons provider (alist-get 'id saved))))))
@@ -2539,11 +2533,11 @@ Return nil if the session is not open."
   (pcase id
     ((pred bufferp) (and (buffer-live-p id) id))
     (`(,provider . ,session-id)
-     (seq-find (lambda (buffer)
+     (car (any (lambda (buffer)
                  (when-let* ((session (buffer-local-value '-session buffer)))
                    (and (eq (car (-session-provider session)) provider)
                         (equal (-session-id session) session-id))))
-               (buffer-list)))))
+               (buffer-list))))))
 
 (defun -session-menu-buffer-at-point (&optional ensure)
   "Return the buffer of the session at point, optionally opening it.
@@ -2557,9 +2551,9 @@ and signal an error otherwise."
            (-session-menu-print)
            (user-error "The session buffer has been killed"))
           (`(,provider . ,session-id)
-           (let ((saved (seq-find (lambda (saved)
-                                     (equal (alist-get 'id saved) session-id))
-                                   (alist-get provider -saved-sessions))))
+           (let ((saved (car (any (lambda (saved)
+                                    (equal (alist-get 'id saved) session-id))
+                                  (alist-get provider -saved-sessions)))))
              (-new-session provider
                            (file-name-as-directory
                             (or (alist-get 'directory saved)
@@ -2665,7 +2659,8 @@ ask, redisplay all of them and reset no cache."
   (when session
     (-with-session-buffer session
       (setq -session-cache nil)))
-  (dolist (buffer (seq-uniq (mapcar #'window-buffer (window-list-1 nil 'nomini t))))
+  (dolist (buffer (delete-dups
+                   (mapcar #'window-buffer (window-list-1 nil 'nomini t))))
     (with-current-buffer buffer
       (when (and (derived-mode-p 'egent-session-menu-mode)
                  (or (not session) (-session-menu-includes-p session)))

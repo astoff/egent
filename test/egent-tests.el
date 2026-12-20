@@ -1665,14 +1665,13 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
   (-with-session
     (let* ((model (lambda ()
                     (alist-get 'value
-                               (alist-get "model"
-                                          (egent--session-get-options -session)
-                                          nil nil #'equal))))
+                               (cdr (assoc "model"
+                                           (egent--session-get-options -session))))))
            (children (cl-letf (((symbol-function 'transient-scope)
                                 (lambda (&rest _) -session)))
                        (egent--settings-children nil)))
-           (spec (seq-find (lambda (c) (equal (plist-get (cdr c) :key) "m"))
-                           children))
+           (spec (car (any (lambda (c) (equal (plist-get (cdr c) :key) "m"))
+                           children)))
            (obj (apply #'make-instance spec))
            (before (funcall model))
            messages)

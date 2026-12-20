@@ -554,8 +554,8 @@ special ids \"mode\", \"model\" and \"effort\"."
 
 (defun -find-option (session id)
   "Return the config option of SESSION with Egent id or ACP id ID."
-  (seq-find (lambda (o) (member id (list (-option-id o) (alist-get 'id o))))
-            (-session-config-options session)))
+  (car (any (lambda (o) (member id (list (-option-id o) (alist-get 'id o))))
+            (-session-config-options session))))
 
 (defun -setting-value (option value)
   "Return VALUE, a value id of the config OPTION, as the agent expects it."

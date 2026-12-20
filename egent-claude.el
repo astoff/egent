@@ -943,9 +943,9 @@ is told about requests that were still pending."
 
 (defun -model-info (session value)
   "Return what Claude Code reported about the model VALUE in SESSION, or nil."
-  (seq-find (lambda (m)
+  (car (any (lambda (m)
               (let-alist m (or (equal .value value) (equal .resolvedModel value))))
-            (-session-models session)))
+            (-session-models session))))
 
 (defun -available-modes (session)
   "Return the permission modes SESSION can switch to, as (ID NAME DESCRIPTION).
@@ -954,10 +954,9 @@ property of the model says.  If the current model is not known, assume
 it does.  The mode in the provider configuration is always included."
   (let ((model (-model-info session (or (-session-model session)
                                         "default")))
-        (configured (alist-get "mode"
-                               (plist-get (cdr (egent--session-provider session))
-                                          :options)
-                               nil nil #'equal)))
+        (configured (cdr (assoc "mode"
+                                (plist-get (cdr (egent--session-provider session))
+                                           :options)))))
     (append
      (seq-filter (lambda (mode)
                    (pcase (car mode)
@@ -1151,8 +1150,8 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
                     (-session-models session))
             ;; The current model might not be among the reported ones.
             (unless (or (null model)
-                        (seq-find (lambda (m) (equal (alist-get 'value m) model))
-                                  (-session-models session)))
+                        (any (lambda (m) (equal (alist-get 'value m) model))
+                             (-session-models session)))
               `((,model (name . ,model)))))))
       ("thinking-display" (name . "Thinking display")
        (description . "How Claude Code reports the model's thinking")

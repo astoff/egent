@@ -44,8 +44,8 @@
 (defun -t3-item (type status text &optional id)
   "Add or update an item of TYPE with STATUS and TEXT and return it.
 If ID is an existing item id, update that item."
-  (if-let* ((item (and id (seq-find (lambda (i) (equal (alist-get 'itemId i) id))
-                                    -t3-items))))
+  (if-let* ((item (and id (car (any (lambda (i) (equal (alist-get 'itemId i) id))
+                                    -t3-items)))))
       (progn (setf (alist-get 'status item) status)
              (setf (alist-get 'text item) text))
     (let ((item `((itemId . ,(or id (format "item-%s" (length -t3-items))))
@@ -195,7 +195,7 @@ If ID is an existing item id, update that item."
   (-with-t3-session
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("mode" . "plan"))) 5)
     (-send "hello")
-    (let ((launch (alist-get "t3_thread_launch" -t3-calls nil nil #'equal)))
+    (let ((launch (cdr (assoc "t3_thread_launch" -t3-calls))))
       (should (equal (alist-get 'message launch) "hello"))
       (should (equal (alist-get 'interactionMode launch) "plan"))
       (should (equal (alist-get 'model (alist-get 'modelSelection launch))
@@ -212,17 +212,16 @@ If ID is an existing item id, update that item."
     ;; A second prompt goes to the same thread.
     (-send "again")
     (should (equal (alist-get 'threadId
-                              (alist-get "t3_thread_send" -t3-calls nil nil #'equal))
+                              (cdr (assoc "t3_thread_send" -t3-calls)))
                    "thread-1"))
     (should (= 2 (how-many "^Hello \\*world\\*$" (point-min) (point-max))))))
 
 (ert-deftest egent-t3-model ()
   (-with-t3-session
     (futur-blocking-wait-to-get-result (egent--session-set-options -session '(("effort" . "low"))) 5)
-    (-wait (lambda () (equal (alist-get "effort"
-                                        (egent-t3--session-model-options -session)
-                                        nil nil #'equal)
-                             "low")))
+    (-wait (lambda ()
+             (equal (cdr (assoc "effort" (egent-t3--session-model-options -session)))
+                    "low")))
     (futur-blocking-wait-to-get-result
      (egent--session-set-options -session '(("model" . "claude-haiku-5-5"))) 5)
     (-wait (lambda () (string-match-p "model: Haiku" (-header-line))))
@@ -231,8 +230,7 @@ If ID is an existing item id, update that item."
     (-send "hello")
     (should (equal (alist-get 'model
                               (alist-get 'modelSelection
-                                         (alist-get "t3_thread_launch" -t3-calls
-                                                    nil nil #'equal)))
+                                         (cdr (assoc "t3_thread_launch" -t3-calls))))
                    "claude-haiku-5-5"))
     ;; Now the thread exists and is configured on the server.
     (futur-blocking-wait-to-get-result
@@ -277,7 +275,7 @@ If ID is an existing item id, update that item."
                      (setq -t3-calls nil)
                      (cons (length (futur-blocking-wait-to-get-result
                                     (egent--provider-sessions 't3 directory)))
-                           (alist-get "t3_thread_list" -t3-calls nil nil #'equal)))))
+                           (cdr (assoc "t3_thread_list" -t3-calls))))))
       (should (equal (funcall list-in "/") '(1 (projectId . "project-1") (cursor . 0) (limit . 100))))
       (should (equal (funcall list-in temporary-file-directory)
                      '(1 (projectId . "project-1") (cursor . 0) (limit . 100))))
