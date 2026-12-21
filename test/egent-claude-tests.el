@@ -105,7 +105,7 @@ command to put in front of that, as for `:wrapper'."
                          (lambda (_config _script &rest args)
                            (setq script-args args)
                            (futur-done nil))))
-                (egent-claude--fork-session 'fake "sid" marker)
+                (egent--fork-session 'claude (assq 'fake egent-providers) "sid" marker)
                 (cadr script-args))))
            (end (copy-marker egent--output-marker))
            (start (save-excursion (goto-char (point-min))

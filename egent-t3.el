@@ -129,19 +129,6 @@ Texts of prompts sent from Emacs whose user messages are not yet seen.")
   (polling nil :documentation "Non-nil while the thread is being read.")
   (timer nil :documentation "Timer of the idle polling."))
 
-;;;###autoload
-(defun -backend (action &rest args)
-  "Perform ACTION with ARGS for the T3 backend.
-See `egent--backend-call'."
-  (pcase action
-    ('create-session (apply #'-session-create args))
-    ('list-sessions (apply #'-list-sessions args))
-    ('fork-session (apply #'-fork-session args))
-    (_ (error "Unknown backend action: %s" action))))
-
-;;;###autoload
-(put 't3 'egent-backend #'-backend)
-
 ;;; Persistent state
 
 (defvar -state nil
@@ -445,7 +432,6 @@ The next connection registers Emacs again and asks for approval."
                               (:copier nil))
   "A connection to an MCP endpoint."
   url token session-id protocol-version (next-id 0))
-
 
 (defun -request-headers (conn)
   "Return the HTTP headers of a message to CONN.
@@ -938,9 +924,7 @@ If PROJECT-ID is nil, return the threads of all projects."
           (page next threads)
         threads))))
 
-;;;###autoload
-(defun -list-sessions (_provider directory)
-  "Return a futur of the threads in DIRECTORY, or of all threads if nil."
+(cl-defmethod egent--list-sessions ((_ (eql 't3)) _provider directory)
   ;; The directory of a thread is the workspace root of its project, so
   ;; the threads in DIRECTORY are those of the projects inside it.
   (futur-let* ((projects <- (-projects))
@@ -970,9 +954,9 @@ If PROJECT-ID is nil, return the threads of all projects."
                                                         projects))))
                 (updated . ,(alist-get 'updatedAt thread))))
             threads)))
-;;;###autoload
-(defun -fork-session (_provider thread fork-point)
-  "Return a futur of a copy of THREAD, an alist with keys `id' and `directory'.
+
+(cl-defmethod egent--fork-session ((_ (eql 't3)) _provider thread fork-point)
+  "Fork THREAD, an alist with keys `id' and `directory'.
 T3 forks threads at runs, not at messages, so FORK-POINT must be nil.
 The copy is in the project of the original.  The server gives the new
 thread its title."

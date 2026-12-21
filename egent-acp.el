@@ -51,19 +51,6 @@ The params of the latest `auth/status_update' notification, as sent.")
   (tool-calls (make-hash-table :test #'equal) :documentation "\
 Hash table from tool call ids to alists with their accumulated state."))
 
-;;;###autoload
-(defun -backend (action &rest args)
-  "Perform ACTION with ARGS for the ACP backend.
-See `egent--backend-call'."
-  (pcase action
-    ('create-session (apply #'-session-create args))
-    ('list-sessions (apply #'-list-sessions args))
-    ('fork-session (apply #'-fork-session args))
-    (_ (error "Unknown backend action: %s" action))))
-
-;;;###autoload
-(put 'acp 'egent-backend #'-backend)
-
 ;;; JSON-RPC
 
 (defun -send (session object)
@@ -525,12 +512,9 @@ futur of the response."
     (egent--with-session-buffer session (egent--finalize-last-block))
     result))
 
-;;;###autoload
-(defun -list-sessions (provider directory)
-  "Return a futur of the sessions saved by PROVIDER in DIRECTORY."
+(cl-defmethod egent--list-sessions ((_ (eql 'acp)) provider directory)
   (futur-let*
-      ((provider (assq provider egent-providers))
-       ;; A session that is not shown anywhere, for the connection.
+      (;; A session that is not shown anywhere, for the connection.
        (session (-session-create :provider provider))
        (_ (-start-process session (-provider-command provider)))
        (init <- (-request session "initialize" (-initialize-params)))
@@ -563,8 +547,8 @@ futur of the response."
     (egent--session-close session)
     sessions))
 
-(defun -fork-session (provider session-id fork-point)
-  "Return a futur of a copy of SESSION-ID, saved by PROVIDER.
+(cl-defmethod egent--fork-session ((_ (eql 'acp)) provider session-id fork-point)
+  "Fork SESSION-ID, saved by PROVIDER.
 The value is an alist with keys `id' and `directory'.  ACP can only
 duplicate sessions, so FORK-POINT must be nil, and the agent must have
 the capability `session.fork'.  The agent doesn't say how it titles the
@@ -573,10 +557,9 @@ agent lists for the session."
   (when fork-point
     (user-error "ACP agents can only duplicate sessions, not fork them at a message"))
   (futur-let*
-      ((entry (assq provider egent-providers))
-       ;; A session that is not shown anywhere, for the connection.
-       (session (-session-create :provider entry))
-       (sessions <- (-list-sessions provider nil))
+      (;; A session that is not shown anywhere, for the connection.
+       (session (-session-create :provider provider))
+       (sessions <- (egent--list-sessions 'acp provider nil))
        (directory (or (alist-get 'directory
                                  (seq-find (lambda (saved)
                                              (equal (alist-get 'id saved)
@@ -584,7 +567,7 @@ agent lists for the session."
                                            sessions))
                       (user-error "Cannot find the directory of session %s"
                                   session-id)))
-       (_ (-start-process session (-provider-command entry)))
+       (_ (-start-process session (-provider-command provider)))
        (init <- (-request session "initialize" (-initialize-params)))
        (_ (setf (-session-capabilities session)
                 (alist-get 'agentCapabilities init)))

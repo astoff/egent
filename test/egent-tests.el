@@ -1219,12 +1219,12 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
 
 (ert-deftest egent-fork-session ()
   (let (call buffer)
-    (put 'egent-tests-fork 'egent-backend
-         (lambda (action &rest args)
-           (pcase action
-             ('fork-session (setq call args)
-                            (futur-done '((id . "new") (directory . "/orig"))))
-             ('create-session (apply #'egent-acp--session-create args)))))
+    (cl-defmethod egent--fork-session ((_ (eql 'egent-tests-fork)) provider &rest args)
+      (setq call (cons (car provider) args))
+      (futur-done '((id . "new") (directory . "/orig"))))
+    ;; Pretend the library of the fake backend is loaded.  Continuations
+    ;; run without our dynamic bindings, so we can't bind `features'.
+    (provide 'egent-egent-tests-fork)
     (let ((egent-providers '((fake :backend egent-tests-fork))))
       (cl-letf (((symbol-function 'egent--new-session)
                  (lambda (provider directory id title)

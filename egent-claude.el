@@ -137,19 +137,6 @@ Number of attempts left to generate a title, or -1 while one is running.")
   (turn-futur nil :documentation "Futur to deliver the result of the current turn to."))
 
 ;;;###autoload
-(defun -backend (action &rest args)
-  "Perform ACTION with ARGS for the Claude Code backend.
-See `egent--backend-call'."
-  (pcase action
-    ('create-session (apply #'-session-create args))
-    ('list-sessions (apply #'-list-sessions args))
-    ('fork-session (apply #'-fork-session args))
-    (_ (error "Unknown backend action: %s" action))))
-
-;;;###autoload
-(put 'claude 'egent-backend #'-backend)
-
-;;;###autoload
 (defun egent-claude-run-cli-command (provider command)
   "Run the Claude Code command COMMAND, as in `claude COMMAND', in a buffer.
 PROVIDER is the name of a provider that uses the `claude' backend.
@@ -1113,12 +1100,10 @@ Return a futur that completes when done."
     (egent--with-session-buffer session
       (egent--finalize-last-block))))
 
-;;;###autoload
-(defun -list-sessions (provider directory)
-  "Return a futur of the sessions Claude Code saved in DIRECTORY.
-If DIRECTORY is nil, list all of them.  PROVIDER is a key of
-`egent-providers'.  The most recently updated session comes first."
-  (futur-let* ((sessions <- (apply #'-run-script (cdr (assq provider egent-providers))
+(cl-defmethod egent--list-sessions ((_ (eql 'claude)) provider directory)
+  "List the sessions Claude Code saved in DIRECTORY, or all if nil.
+The most recently updated session comes first."
+  (futur-let* ((sessions <- (apply #'-run-script (cdr provider)
                                    -list-script
                                    (and directory
                                         (list (directory-file-name
@@ -1134,8 +1119,8 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
                                        "%FT%T%z" (/ .last_modified 1000.0)))))))
                   sessions))))
 
-(defun -fork-session (provider session-id fork-point)
-  "Return a futur of the fork of SESSION-ID, saved by PROVIDER.
+(cl-defmethod egent--fork-session ((_ (eql 'claude)) provider session-id fork-point)
+  "Fork SESSION-ID, saved by PROVIDER.
 If FORK-POINT, a marker, is non-nil, the fork ends with the last message
 before it.  That is the last block of a message of the user or the agent
 that has an id, which is that of a transcript entry or of an API message,
@@ -1159,7 +1144,7 @@ original."
                   id)
                  (_ (user-error
                      "There is no message to fork at before this point"))))))))
-    (-run-script (cdr (assq provider egent-providers))
+    (-run-script (cdr provider)
                  -fork-script session-id (or message-id ""))))
 
 ;;; Backend protocol

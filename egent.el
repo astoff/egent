@@ -39,10 +39,12 @@
 ;; Entry points: `egent-find-session' starts a session and
 ;; `egent-list-sessions' lists the sessions.
 ;;
-;; Writing a backend: define a struct including `egent--session',
-;; autoloaded `egent-backend' property of the
-;; backend symbol (see `egent--backend-call'), and methods of the
-;; generic functions in the "Backend protocol" section below.  Backends report
+;; Writing a backend: define a struct including `egent--session'
+;; with the constructor `egent-BACKEND--session-create' and methods of
+;; the generic functions in the "Backend protocol" section below.  The
+;; ones that take a backend argument are specialized on
+;; `(eql BACKEND)', the :backend property of providers; the library
+;; `egent-BACKEND' is loaded on demand.  Backends report
 ;; what happens with the functions of the "Frontend protocol" section.
 ;; Asynchronous operations return futurs (see futur.el).
 
@@ -462,31 +464,26 @@ whose failure the user should learn about, as in
 
 ;;; Backend protocol
 
-(defun -backend-call (backend action &rest args)
-  "Call the function of BACKEND, a symbol, for ACTION with ARGS.
-Backends set the `egent-backend' property of their symbol to a function
-taking (ACTION &rest ARGS), in an autoloaded form, so that using the
-backend loads it.  ACTION is one of
+(cl-defgeneric -list-sessions (backend provider directory)
+  "Return a futur of the sessions saved by PROVIDER.
+The value is a list of alists with keys `id', `title', `directory' and
+`updated' (an ISO 8601 time string), where only `id' is mandatory.
+PROVIDER is an entry of `egent-providers', BACKEND its :backend
+property, and DIRECTORY, if non-nil, restricts the listing to the
+sessions in that directory or, if the backend has a notion of projects,
+those of the projects inside it.")
 
-  `create-session'  Return a new session, which is not started yet.  ARGS
-                    are keyword arguments to initialize the slots.
-  `list-sessions'   Return a futur of the sessions saved by a provider.
-                    ARGS are the provider name and a directory or nil.
-  `fork-session'    Return a futur of an alist describing a copy of a
-                    saved session, with keys `id', `directory' (that of
-                    the original, where the copy works) and, if the
-                    backend gives the copy a title, `title'.  ARGS are
-                    the provider name, the id of the session and a
-                    marker in a session buffer or nil.  If it is
-                    non-nil, the copy has only the messages up to and
-                    including the last one shown before the marker.  The
-                    backend finds out which that is from the blocks of
-                    the buffer, for example from their ids.  Backends
-                    that can't do that, or can't fork at all, signal a
-                    `user-error'."
-  (apply (or (get backend 'egent-backend)
-             (user-error "%s is not a known Egent backend" backend))
-         action args))
+(cl-defgeneric -fork-session (backend provider session-id fork-point)
+  "Return a futur of an alist describing a copy of a saved session.
+Its keys are `id', `directory' and, if the backend gives the copy a
+title, `title'.
+
+PROVIDER is an entry of `egent-providers', BACKEND its :backend
+property, and SESSION-ID indicates the session to be forked.
+FORK-POINT, if non-nil, is a marker in a session buffer; the copy should
+include only the messages up to and including the message shown before
+the marker.  Backends that can't do that, or can't fork at all, signal a
+`user-error'.")
 
 (cl-defgeneric -session-start (session)
   "Start SESSION, that is, launch the agent and create a session.
@@ -1887,6 +1884,14 @@ Used as `filter-buffer-substring-function' in session buffers."
 
 ;;; Commands
 
+(defun -provider-backend (provider)
+  "Return the backend of PROVIDER, ensuring it's loaded.
+PROVIDER should be an entry of `egent-providers'."
+  (let ((backend (or (plist-get (cdr provider) :backend)
+                     (user-error "Provider %s has no :backend" (car provider)))))
+    (require (intern (format "egent-%s" backend)))
+    backend))
+
 (defun -format-session (template session)
   "Expand TEMPLATE, a buffer name or prompt, for SESSION.
 TEMPLATE is a function called with SESSION, or a string for
@@ -1934,16 +1939,6 @@ only those of these providers or whose directory contains DIRECTORY."
                 (file-in-directory-p directory (-session-directory session))))))
    (buffer-list)))
 
-(defun -session-create (provider &rest args)
-  "Return a new session of PROVIDER, which is not started yet.
-PROVIDER is a key of `egent-providers'.  ARGS are keyword arguments to
-initialize further slots of `egent--session'."
-  (let* ((entry (or (assq provider egent-providers)
-                    (error "Unknown provider: %s" provider)))
-         (backend (or (plist-get (cdr entry) :backend)
-                      (error "Provider %s has no :backend" provider))))
-    (apply #'-backend-call backend 'create-session :provider entry args)))
-
 (defun -provider-sessions (provider directory)
   "List the sessions saved by PROVIDER, a key of `egent-providers'.
 If DIRECTORY is non-nil, list only the sessions in that directory or, if
@@ -1951,12 +1946,10 @@ the backend has a notion of projects, those of the projects inside it.
 Return a futur of a list of alists with keys `id', `title', `directory'
 and `updated' (an ISO 8601 time string), where only `id' is mandatory.
 
-The backend handles the `list-sessions' action, with PROVIDER and
-DIRECTORY as arguments."
-  (let ((config (or (cdr (assq provider egent-providers))
-                    (error "Unknown provider: %s" provider))))
-    (-backend-call (plist-get config :backend) 'list-sessions
-                   provider directory)))
+The backend handles this with `egent--list-sessions'."
+  (let ((entry (or (assq provider egent-providers)
+                   (error "Unknown provider: %s" provider))))
+    (-list-sessions (-provider-backend entry) entry directory)))
 
 (defvar -session-history nil
   "Minibuffer history of the sessions chosen with `egent-find-session'.")
@@ -2119,11 +2112,15 @@ If ID is non-nil, resume the saved session with that id.  TITLE is the
 title of the session, if known.  In the new buffer,
 `egent-default-provider' is PROVIDER.  Prompts sent while the session
 starts are queued."
-  (let* ((session (-session-create provider
-                                   :id id
-                                   :title title
-                                   :updated (let ((current-time-list nil))
-                                              (current-time))))
+  (let* ((entry (or (assq provider egent-providers)
+                    (error "Unknown provider: %s" provider)))
+         (session (funcall (intern (format "egent-%s--session-create"
+                                           (-provider-backend entry)))
+                           :provider entry
+                           :id id
+                           :title title
+                           :updated (let ((current-time-list nil))
+                                      (current-time))))
          (buffer (generate-new-buffer "*egent*")))
     (setf (-session-buffer session) buffer)
     (with-current-buffer buffer
@@ -2271,10 +2268,10 @@ Return a futur of the buffer of the new session."
                    (or (-session-id -session)
                        (user-error "This session has not started yet"))
                    (and (< source -output-marker) source))))))
-       (config (or (cdr (assq provider egent-providers))
-                   (user-error "Unknown provider: %s" provider)))
-       (forked <- (-backend-call (plist-get config :backend)
-                                 'fork-session provider session-id fork-point))
+       (entry (or (assq provider egent-providers)
+                  (user-error "Unknown provider: %s" provider)))
+       (forked <- (-fork-session (-provider-backend entry)
+                                 entry session-id fork-point))
        ;; This runs in a futur continuation, so in a thread, but the
        ;; backends make their processes readable from the main thread.
        (buffer (let-alist forked
