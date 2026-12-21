@@ -1807,8 +1807,15 @@ To be used as :filter property of a menu item."
       (call-interactively command)
       (completion-at-point))))
 
+(defun -header-line-menu (event)
+  "Pop up the session menu at EVENT, a click on the header line."
+  (interactive "e" ignore)
+  (with-current-buffer (window-buffer (posn-window (event-start event)))
+    (popup-menu (symbol-value '-session-mode-menu) event)))
+
 (defvar-keymap egent-session-mode-map
   :doc "Keymap for `egent-session-mode'."
+  "<header-line> <down-mouse-1>" #'-header-line-menu
   "/" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
   "@" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
   "C-c C-a" #'egent-answer
@@ -1819,6 +1826,32 @@ To be used as :filter property of a menu item."
   "C-c C-s" #'egent-session-settings
   "C-c C-u" #'egent-clear-queue
   "S-<return>" #'newline)
+
+(easy-menu-define -session-mode-menu egent-session-mode-map
+  "Menu for `egent-session-mode'."
+  `("Egent"
+    ["Flush Queue" egent-send-immediately
+     :active (and -session (-session-queue -session))
+     :help "Send new prompts waiting in the queue (steering)"]
+    ["Clear Queue" egent-clear-queue
+     :active (and -session (-session-queue -session))
+     :help "Discard prompts waiting in the queue"]
+    ["Interrupt" comint-interrupt-subjob
+     :active (and -session (-session-turn -session))
+     :help "Cancel the current prompt turn and discard queued prompts"]
+    ["Quit Session" egent-quit
+     :help "Terminate this session, keeping the buffer"]
+    ["Rename Session" egent-rename-session
+     :help "Change the current session title"]
+    ["Fork Session" egent-fork-session
+     :help "Start a new session branching off from the current one"]
+    ("Session Settings" :filter -settings-menu-items)
+    "---"
+    ["Find or Start Session" egent-find-session
+     :help "Start a new session or resume a saved one"]
+    ["List Sessions" egent-list-sessions
+     :help "List the open and saved sessions"]
+    ["Customize Egent" (customize-group 'egent)]))
 
 (define-derived-mode egent-session-mode comint-mode "Egent"
   "Major mode for conversing with a coding agent.
@@ -2387,6 +2420,19 @@ Return nil if VALUE-ID is nil, that is, if the setting has no value."
                                  (-setting-choice-name obj (oref obj current)))
                 names))))
 
+(defun -set-option (session id name value value-name)
+  "Set the option ID of SESSION to VALUE, then report the outcome.
+NAME and VALUE-NAME are the display names of the option and of VALUE."
+  (futur-let*
+      ((_ <- (condition-case err
+                 (-session-set-options session (list (cons id value)))
+               (t (futur-failed err)))))
+    :on-error (lambda (err)
+                (-report-failure session "Setting the option" err))
+    (-refresh-session-menus session)
+    (message "%s set to `%s'" name value-name)
+    nil))
+
 (defun -settings-children (_children)
   "Return the suffixes of the settings menu, for the session in its scope."
   (let ((session (transient-scope))
@@ -2406,18 +2452,10 @@ Return nil if VALUE-ID is nil, that is, if the setting has no value."
              (or .name id)
              (lambda ()
                (interactive)
-               (futur-let*
-                   ((obj (transient-suffix-object))
-                    (value (transient-infix-read obj))
-                    (name (oref obj description))
-                    (_ <- (condition-case err
-                              (-session-set-options session (list (cons id value)))
-                            (t (futur-failed err)))))
-                 :on-error (lambda (err)
-                             (-report-failure session "Setting the option" err))
-                 (-refresh-session-menus session)
-                 (message "%s set to `%s'" name (-setting-choice-name obj value))
-                 nil))
+               (let* ((obj (transient-suffix-object))
+                      (value (transient-infix-read obj)))
+                 (-set-option session id (oref obj description)
+                              value (-setting-choice-name obj value))))
              :class (if (length= .options 2)
                         '-transient-setting-toggle
                       '-transient-setting-menu)
@@ -2435,6 +2473,31 @@ Return nil if VALUE-ID is nil, that is, if the setting has no value."
                               "(untitled)")))
    :setup-children -settings-children])
 (put '-settings-transient 'completion-predicate 'ignore)
+
+(defun -settings-menu-items (_items)
+  "Return the items of the session settings submenu of the current session.
+Each setting is a submenu with a radio item for each of its values.  To
+be used as :filter property of a menu item."
+  (when-let* ((session -session))
+    (mapcar
+     (pcase-lambda (`(,id . ,props))
+       (let-alist props
+         `(,(or .name id)
+           :help ,.description
+           ,@(mapcar
+              (pcase-lambda (`(,value-id . ,choice))
+                (let ((value-name (or (alist-get 'name choice)
+                                      (format "%s" value-id))))
+                  `[,value-name
+                    ,(lambda ()
+                       (interactive)
+                       (-set-option session id (or .name id)
+                                    value-id value-name))
+                    :style radio
+                    :selected ,(equal value-id .value)
+                    :help ,(alist-get 'description choice)]))
+              .options))))
+     (-session-get-options session))))
 
 (defun egent-session-settings ()
   "Show a menu to view and change the settings of the current session.
@@ -2691,6 +2754,32 @@ session of the current session buffer."
   "R" #'egent-rename-session
   "F" #'egent-fork-session)
 
+(easy-menu-define nil egent-session-menu-mode-map
+  "Menu for `egent-session-menu-mode'."
+  '("Egent"
+    ["Refresh" revert-buffer
+     :help "Reload the list of saved sessions"]
+    ["Quit" quit-window
+     :help "Close the session list"]
+    "---"
+    ["Customize Egent" (customize-group 'egent)]))
+
+(defun -session-menu-context-menu (menu click)
+  "Context menu for the session at CLICK in a session list.
+MENU and CLICK are as expected of a member of `context-menu-functions'."
+  (mouse-set-point click)
+  (when (tabulated-list-get-id)
+    (dolist (item '(["Visit Session" egent-session-menu-visit
+                     :help "Show the session at point, resuming it if it is saved"]
+                    ["Display Session" egent-session-menu-display
+                     :help "Show the session at point in another window"]
+                    ["Rename Session" egent-rename-session]
+                    ["Fork Session" egent-fork-session]
+                    ["Quit Session" egent-session-menu-quit-session]
+                    ["Kill Buffer" egent-session-menu-kill-buffer]))
+      (easy-menu-add-item menu nil item)))
+  menu)
+
 (define-derived-mode egent-session-menu-mode tabulated-list-mode
   "Egent Sessions"
   "Major mode for listing Egent sessions.
@@ -2708,6 +2797,7 @@ providers, most recently updated first.
         tabulated-list-padding 1
         mode-line-process '(:eval (when (plusp -session-menu-pending) ":Loading")))
   (add-hook 'tabulated-list-revert-hook #'-list-saved-sessions nil t)
+  (add-hook 'context-menu-functions #'-session-menu-context-menu nil t)
   (tabulated-list-init-header))
 
 (defun -session-menu-print ()
