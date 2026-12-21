@@ -92,6 +92,39 @@ command to put in front of that, as for `:wrapper'."
     (should (equal (egent--session-token-cost -session) '(0.25 . "USD")))
     (should (string-match-p "cost: 0.25 USD" (-header-line)))))
 
+(ert-deftest egent-claude-fork-point ()
+  (-with-claude-session
+    (-send "hello")
+    ;; Streamed messages have the id the API gave them.
+    (should (equal (egent--block-id (-block-of-type 'message))
+                   '(message "msg_1" . 1)))
+    (let* ((script-args nil)
+           (fork-point
+            (lambda (marker)
+              (cl-letf (((symbol-function 'egent-claude--run-script)
+                         (lambda (_config _script &rest args)
+                           (setq script-args args)
+                           (futur-done nil))))
+                (egent-claude--fork-session 'fake "sid" marker)
+                (cadr script-args))))
+           (end (copy-marker egent--output-marker))
+           (start (save-excursion (goto-char (point-min))
+                                  (let ((case-fold-search nil))
+                                    (search-forward "Hello"))
+                                  (point-marker))))
+      (setf (alist-get 'fake egent-providers) '(:backend claude))
+      ;; After the message, or inside it, the fork point is its message.
+      (should (equal (funcall fork-point end) "msg_1"))
+      (should (equal (funcall fork-point start) "msg_1"))
+      (should (equal (funcall fork-point nil) ""))
+      ;; Replayed messages are told apart by their transcript entries.
+      (egent--update-message -session "uuid-a" 'user "Question" t)
+      (egent--update-message -session '("uuid-b" . 0) 'message "Answer" t)
+      (should (equal (funcall fork-point (copy-marker egent--output-marker))
+                     "uuid-b"))
+      (should-error (funcall fork-point (copy-marker (point-min)))
+                    :type 'user-error))))
+
 (ert-deftest egent-claude-generate-title ()
   "Claude Code is asked to title the latest prompts, until it succeeds."
   (-with-claude-session

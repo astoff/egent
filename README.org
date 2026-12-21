@@ -17,7 +17,7 @@ Main features:
 - Comint-style buffer for agent interaction.
 - Streaming Markdown rendering of agent output via =markdown-ts-mode=.
 - Session listing buffer with live updates.
-- Resuming saved sessions (to-do: forking).
+- Resume and fork saved sessions.
 - Completion of slash commands and file names in the prompt.
 - Multi-backend architecture.
 
@@ -72,6 +72,9 @@ commands are available:
 - =egent-session-settings= (=C-c C-s=): Show the settings menu (model,
   permissions mode, etc.).
 - =egent-rename-session= (=C-c C-r=): Change the title of the session.
+- =egent-fork-session= (=C-c C-f=, or =F= in the session list):
+  Duplicate a session, or, from a session buffer with point after a
+  message, only the conversation up to and including that message.
 - =egent-quit= (=C-c C-d=): Kill the agent subprocess, keeping the
   buffer open.
 - =egent-answer= (=C-c C-a=): Answer a pending permission request or
@@ -171,5 +174,5 @@ In summary, Egent chooses the following trade-offs:
 - Less code, with the right hooks for extensibility.
 - Fewer dependencies, without integrating with third-party extensions.
 - Follow the traditional Emacs UI style rather than staying close to
-  agent TUI fashion.
+  coding-agent TUI fashion.
 - Backend agnostic, with hooks for backend-specific extensions.

@@ -1217,6 +1217,44 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (egent--update-message session "m1" 'message "Done" t)
         (should (eq (funcall hidden '(tool . "c1")) (and setting t)))))))
 
+(ert-deftest egent-fork-session ()
+  (let (call buffer)
+    (put 'egent-tests-fork 'egent-backend
+         (lambda (action &rest args)
+           (pcase action
+             ('fork-session (setq call args)
+                            (futur-done '((id . "new") (directory . "/orig"))))
+             ('create-session (apply #'egent-acp--session-create args)))))
+    (let ((egent-providers '((fake :backend egent-tests-fork))))
+      (cl-letf (((symbol-function 'egent--new-session)
+                 (lambda (provider directory id title)
+                   (setq buffer (list provider directory id title)))))
+        ;; A saved session is copied.
+        (futur-blocking-wait-to-get-result
+         (egent-fork-session '(fake . "old") t))
+        (should (equal call '(fake "old" nil)))
+        ;; The new session is where the original is.
+        (should (equal buffer '(fake "/orig/" "new" nil)))
+        ;; A marker in a session buffer designates the session and the
+        ;; point to fork at, unless it is at the prompt.
+        (with-temp-buffer
+          (egent-session-mode)
+          (let ((session (egent-acp--session-create
+                          :provider (car egent-providers) :id "open"
+                          :buffer (current-buffer))))
+            (setq egent--session session)
+            (egent--update-message session "m" 'message "Hello" t)
+            (let ((inside (copy-marker (point-min)))
+                  (prompt (copy-marker (point-max))))
+              (futur-blocking-wait-to-get-result
+               (egent-fork-session inside t))
+              (should (equal call (list 'fake "open" inside)))
+              (futur-blocking-wait-to-get-result
+               (egent-fork-session prompt t))
+              (should (equal call '(fake "open" nil))))
+            ;; Keep the buffer's process from reporting to a dead session.
+            (setq egent--session nil)))))))
+
 (ert-deftest egent-undo-keeps-output ()
   ;; Output arriving while the user edits the prompt is not undone.
   (with-temp-buffer

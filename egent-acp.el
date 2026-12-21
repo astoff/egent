@@ -58,6 +58,7 @@ See `egent--backend-call'."
   (pcase action
     ('create-session (apply #'-session-create args))
     ('list-sessions (apply #'-list-sessions args))
+    ('fork-session (apply #'-fork-session args))
     (_ (error "Unknown backend action: %s" action))))
 
 ;;;###autoload
@@ -185,7 +186,10 @@ buffer."
                                       (unwind-protect
                                           (-on-exit session event)
                                         (when-let* ((buffer (process-buffer proc)))
-                                          (kill-buffer buffer)))))))))
+                                          (kill-buffer buffer)))))))
+    ;; Sessions can start in a thread, as when futur runs the
+    ;; continuation of a fork, but the main thread must read the output.
+    (set-process-thread (-session-process session) nil)))
 
 (defun -on-exit (session event)
   "Report that the process of SESSION ended, with the sentinel EVENT.
@@ -524,6 +528,46 @@ futur of the response."
                 (futur-failed err))
     (egent--session-close session)
     sessions))
+
+(defun -fork-session (provider session-id fork-point)
+  "Return a futur of a copy of SESSION-ID, saved by PROVIDER.
+The value is an alist with keys `id' and `directory'.  ACP can only
+duplicate sessions, so FORK-POINT must be nil, and the agent must have
+the capability `session.fork'.  The agent doesn't say how it titles the
+fork.  The request needs the directory of the original, which the
+agent lists for the session."
+  (when fork-point
+    (user-error "ACP agents can only duplicate sessions, not fork them at a message"))
+  (futur-let*
+      ((entry (assq provider egent-providers))
+       ;; A session that is not shown anywhere, for the connection.
+       (session (-session-create :provider entry))
+       (sessions <- (-list-sessions provider nil))
+       (directory (or (alist-get 'directory
+                                 (seq-find (lambda (saved)
+                                             (equal (alist-get 'id saved)
+                                                    session-id))
+                                           sessions))
+                      (user-error "Cannot find the directory of session %s"
+                                  session-id)))
+       (_ (-start-process session (-provider-command entry)))
+       (init <- (-request session "initialize" (-initialize-params)))
+       (_ (setf (-session-capabilities session)
+                (alist-get 'agentCapabilities init)))
+       (result <- (if (-session-supports-p session 'fork)
+                      (-request session "session/fork"
+                                `((sessionId . ,session-id)
+                                  (cwd . ,(directory-file-name
+                                           (expand-file-name directory)))
+                                  (mcpServers . [])))
+                    (futur-failed
+                     '(user-error "This agent can't fork sessions")))))
+    :on-error (lambda (err)
+                (egent--session-close session)
+                (futur-failed err))
+    (egent--session-close session)
+    `((id . ,(alist-get 'sessionId result))
+      (directory . ,directory))))
 
 (cl-defmethod egent--session-send-message ((session -session) text)
   (when (egent--session-turn session)

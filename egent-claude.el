@@ -120,6 +120,9 @@ Hash table from (PARENT . INDEX) to the content block of the message
 being streamed, a plist with keys :type and, for tool uses, :id.")
   (streamed (make-hash-table :test #'equal) :documentation "\
 Hash table of the ids of messages whose text was streamed.")
+  (streaming nil :documentation "\
+Id (as the API gives it) of the message being streamed, if it is one of
+the main agent.")
   (mode nil :documentation "Id of the current permission mode.")
   (model nil :documentation "Value of the current model.")
   (thinking-display nil :documentation "\
@@ -140,6 +143,7 @@ See `egent--backend-call'."
   (pcase action
     ('create-session (apply #'-session-create args))
     ('list-sessions (apply #'-list-sessions args))
+    ('fork-session (apply #'-fork-session args))
     (_ (error "Unknown backend action: %s" action))))
 
 ;;;###autoload
@@ -390,8 +394,9 @@ RESULT is the structured result of the tool, if known."
 
 (defun -handle-content-block (session message-id key index block)
   "Handle BLOCK, a content block of the complete message MESSAGE-ID in SESSION.
-KEY identifies the frame or transcript entry, and INDEX is the position
-of the block in it."
+KEY identifies the frame or transcript entry, UUID is the id of the
+transcript entry, if known, and INDEX is the position of the block in
+it."
   (let-alist block
     (pcase .type
       ("text"
@@ -450,6 +455,13 @@ These carry the results of tool calls."
         (when cost (cons cost "USD")))
   (egent--refresh-session-menus session))
 
+(defun -streamed-id (session key)
+  "Return the id of the streamed content block KEY of SESSION.
+KEY is (PARENT . INDEX).  The id, like those of complete messages, is
+(MESSAGE . INDEX), but MESSAGE is the id of the API message, since the
+transcript entry is not known yet."
+  (cons (-session-streaming session) (cdr key)))
+
 (defun -handle-stream-event (session frame)
   "Handle FRAME, a streaming event of a message in SESSION."
   (let-alist frame
@@ -458,6 +470,8 @@ These carry the results of tool calls."
       (pcase .event.type
         ("message_start"
          (puthash .event.message.id t (-session-streamed session))
+         (when (null parent)
+           (setf (-session-streaming session) .event.message.id))
          (when (and .event.message.usage (null parent))
            (-note-usage session .event.message.usage)))
         ("content_block_start"
@@ -470,9 +484,11 @@ These carry the results of tool calls."
              (when (null parent)
                (pcase (plist-get block :type)
                  ("text" (when .text
-                           (egent--insert-chunk session 'message .text)))
+                           (egent--insert-chunk session 'message .text
+                                              (-streamed-id session key))))
                  ("thinking" (unless (string-empty-p (or .thinking ""))
-                               (egent--insert-chunk session 'thought .thinking))))))))
+                               (egent--insert-chunk session 'thought .thinking
+                                                     (-streamed-id session key)))))))))
         ("content_block_stop"
          (let ((block (gethash key (-session-blocks session))))
            (remhash key (-session-blocks session))
@@ -801,6 +817,29 @@ json.dump([dataclasses.asdict(message) for message in messages], sys.stdout)
 "
   "Python script that prints, as JSON, the messages of the saved session argv[1].")
 
+(defconst -fork-script "\
+import json, sys
+from claude_agent_sdk import fork_session, get_session_info, get_session_messages
+session, point = sys.argv[1], sys.argv[2]
+info = get_session_info(session)
+if info is None:
+    sys.exit('Cannot find session ' + session)
+if point.startswith('msg_'):
+    # An API message id.  A message has an entry per content block.
+    uuids = [m.uuid for m in get_session_messages(session)
+             if m.message.get('id') == point]
+    if not uuids:
+        sys.exit('Cannot find the message to fork at in the saved session')
+    point = uuids[-1]
+result = fork_session(session, None, point or None)
+json.dump({'id': result.session_id, 'directory': info.cwd}, sys.stdout)
+"
+  "Python script that forks the saved session argv[1], printing the new id as JSON.
+Argv[2] identifies the last message to keep: the uuid of a transcript
+entry, the id of an API message (starting with \"msg_\") or empty to
+copy the whole session.  The SDK finds the session in any project.
+Claude Code titles the fork after the original, with \"(fork)\" appended.")
+
 (defconst -repl-script "\
 import importlib.util, os, shutil, sys
 spec = importlib.util.find_spec('claude_agent_sdk')
@@ -913,7 +952,10 @@ standard error."
                                       (unwind-protect
                                           (-on-exit session event)
                                         (when-let* ((buffer (process-buffer proc)))
-                                          (kill-buffer buffer)))))))))
+                                          (kill-buffer buffer)))))))
+    ;; Sessions can start in a thread, as when futur runs the
+    ;; continuation of a fork, but the main thread must read the output.
+    (set-process-thread (-session-process session) nil)))
 
 (defun -on-exit (session event)
   "Report that the process of SESSION ended, with the sentinel EVENT.
@@ -1091,6 +1133,34 @@ If DIRECTORY is nil, list all of them.  PROVIDER is a key of
                           (updated . ,(format-time-string
                                        "%FT%T%z" (/ .last_modified 1000.0)))))))
                   sessions))))
+
+(defun -fork-session (provider session-id fork-point)
+  "Return a futur of the fork of SESSION-ID, saved by PROVIDER.
+If FORK-POINT, a marker, is non-nil, the fork ends with the last message
+before it.  That is the last block of a message of the user or the agent
+that has an id, which is that of a transcript entry or of an API message,
+see `-fork-script'.  Prompts typed in Emacs are not blocks, so a prompt
+that hasn't been answered yet doesn't count.  The value of the futur is
+an alist with the keys `id' and `directory', the directory of the
+original."
+  (let ((message-id
+         (when fork-point
+           (with-current-buffer (marker-buffer fork-point)
+             (let ((block (or (get-text-property fork-point 'egent-block)
+                              (egent--block-before (marker-position fork-point)))))
+               (while (and block
+                           (not (and (memq (egent--block-type block)
+                                           '(user message))
+                                     (egent--block-id block))))
+                 (setq block (egent--block-before (egent--block-start block))))
+               (pcase (and block (egent--block-id block))
+                 ((or `(user . ,(and (pred stringp) id))
+                      `(message ,(and (pred stringp) id) . ,_))
+                  id)
+                 (_ (user-error
+                     "There is no message to fork at before this point"))))))))
+    (-run-script (cdr (assq provider egent-providers))
+                 -fork-script session-id (or message-id ""))))
 
 ;;; Backend protocol
 

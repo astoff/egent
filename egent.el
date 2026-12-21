@@ -471,7 +471,19 @@ backend loads it.  ACTION is one of
   `create-session'  Return a new session, which is not started yet.  ARGS
                     are keyword arguments to initialize the slots.
   `list-sessions'   Return a futur of the sessions saved by a provider.
-                    ARGS are the provider name and a directory or nil."
+                    ARGS are the provider name and a directory or nil.
+  `fork-session'    Return a futur of an alist describing a copy of a
+                    saved session, with keys `id', `directory' (that of
+                    the original, where the copy works) and, if the
+                    backend gives the copy a title, `title'.  ARGS are
+                    the provider name, the id of the session and a
+                    marker in a session buffer or nil.  If it is
+                    non-nil, the copy has only the messages up to and
+                    including the last one shown before the marker.  The
+                    backend finds out which that is from the blocks of
+                    the buffer, for example from their ids.  Backends
+                    that can't do that, or can't fork at all, signal a
+                    `user-error'."
   (apply (or (get backend 'egent-backend)
              (user-error "%s is not a known Egent backend" backend))
          action args))
@@ -1241,17 +1253,20 @@ The buffer name and the prompt reflect the title."
       (-update-prompt))
     (-refresh-session-menus session)))
 
-(defun -insert-chunk (session type text)
+(defun -insert-chunk (session type text &optional id)
   "Show TEXT, a chunk of a streamed message, in SESSION's buffer.
 TYPE is `message' for agent messages, `thought' for agent thoughts or
 `user' for user messages (which the agent sends when replaying a
-session).  Consecutive chunks of the same type are joined."
+session).  Consecutive chunks of the same type are joined.  ID, if
+non-nil, identifies the message as it does for `egent--update-message',
+and is used if the chunk starts a new block."
   (-with-session-buffer session
     (let ((block (-last-block)))
       (unless (and block
                    (eq (-block-type block) type)
                    (-block-streaming block))
-        (setq block (-add-block type (list (cons 'text "")) nil t)))
+        (setq block (-add-block type (list (cons 'text ""))
+                                (and id (cons type id)) t)))
       (let ((old (alist-get 'text (-block-data block))))
         (setf (alist-get 'text (-block-data block)) (concat old text))
         (-append-to-block
@@ -1793,6 +1808,7 @@ To be used as :filter property of a menu item."
   "@" (list 'menu-item nil #'self-insert-command :filter #'-maybe-complete)
   "C-c C-a" #'egent-answer
   "C-c C-d" #'egent-quit
+  "C-c C-f" #'egent-fork-session
   "C-c RET" #'egent-send-immediately
   "C-c C-r" #'egent-rename-session
   "C-c C-s" #'egent-session-settings
@@ -2230,7 +2246,62 @@ Signal an error if the backend does not support steering."
                      answer))))
     (-resolve-elicitation block answer t)))
 
-;;; Session settings
+;;;; Forking
+
+(defun egent-fork-session (source &optional nodisplay)
+  "Fork the saved session SOURCE and show the new session, unless NODISPLAY.
+SOURCE is either a cons (PROVIDER . SESSION-ID) or a marker in the
+buffer of an open session.  A cons designates a saved session, and the
+new session is a copy of it.  A marker designates the session of its
+buffer, and the new session has the messages of the original only up to
+and including the last message shown before the marker, unless the
+marker is at the prompt, in which case it is a copy as well.
+
+The new session works in the directory of the original.  Backends that
+can only copy sessions signal a `user-error' for a marker that is not at
+the prompt.
+
+Interactively, fork the session at point in a session list, or the
+session of the current session buffer, at point.
+
+Return a futur of the buffer of the new session."
+  (interactive
+   (list (cond
+          ((derived-mode-p 'egent-session-menu-mode)
+           (pcase (or (tabulated-list-get-id) (user-error "No session here"))
+             (`(,_ . ,_) (tabulated-list-get-id))
+             (_ (user-error "This session has not started yet"))))
+          ((derived-mode-p 'egent-session-mode) (point-marker))
+          (t (user-error "Not in a session or session list"))))
+   egent-session-mode egent-session-menu-mode)
+  (futur-let*
+      ((`(,provider ,session-id ,fork-point)
+        (pcase source
+          (`(,provider . ,id) (list provider id nil))
+          ((pred markerp)
+           (with-current-buffer (marker-buffer source)
+             (list (car (-session-provider -session))
+                   (or (-session-id -session)
+                       (user-error "This session has not started yet"))
+                   (and (< source -output-marker) source))))))
+       (config (or (cdr (assq provider egent-providers))
+                   (user-error "Unknown provider: %s" provider)))
+       (forked <- (-backend-call (plist-get config :backend)
+                                 'fork-session provider session-id fork-point))
+       ;; This runs in a futur continuation, so in a thread, but the
+       ;; backends make their processes readable from the main thread.
+       (buffer (let-alist forked
+                 (-new-session provider
+                               (file-name-as-directory
+                                (expand-file-name .directory))
+                               .id .title))))
+    :on-error (lambda (err)
+                (message "Forking the session failed: %s"
+                         (error-message-string err)))
+    (unless nodisplay (pop-to-buffer buffer))
+    buffer))
+
+;;;; Session settings
 
 (defclass -transient-setting (transient-suffix)
   ((current :initarg :current :initform nil
@@ -2612,7 +2683,8 @@ session of the current session buffer."
   "C-o" #'egent-session-menu-display
   "k" #'egent-session-menu-quit-session
   "D" #'egent-session-menu-kill-buffer
-  "R" #'egent-rename-session)
+  "R" #'egent-rename-session
+  "F" #'egent-fork-session)
 
 (define-derived-mode egent-session-menu-mode tabulated-list-mode
   "Egent Sessions"

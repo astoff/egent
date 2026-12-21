@@ -136,6 +136,7 @@ See `egent--backend-call'."
   (pcase action
     ('create-session (apply #'-session-create args))
     ('list-sessions (apply #'-list-sessions args))
+    ('fork-session (apply #'-fork-session args))
     (_ (error "Unknown backend action: %s" action))))
 
 ;;;###autoload
@@ -969,6 +970,30 @@ If PROJECT-ID is nil, return the threads of all projects."
                                                         projects))))
                 (updated . ,(alist-get 'updatedAt thread))))
             threads)))
+;;;###autoload
+(defun -fork-session (_provider thread fork-point)
+  "Return a futur of a copy of THREAD, an alist with keys `id' and `directory'.
+T3 forks threads at runs, not at messages, so FORK-POINT must be nil.
+The copy is in the project of the original.  The server gives the new
+thread its title."
+  (when fork-point
+    (user-error "T3 can only duplicate threads, not fork them at a message"))
+  (futur-let* ((result <- (-call "t3_thread_transfer"
+                                 `((action . "fork") (threadId . ,thread))))
+               (id (alist-get 'targetThreadId result))
+               (value <- (-call "t3_thread_read"
+                                `((threadId . ,id) (view . "activity")
+                                  (limit . 1))))
+               (projects <- (-projects)))
+    `((id . ,id)
+      (directory
+       . ,(alist-get 'workspaceRoot
+                     (seq-find (lambda (p)
+                                 (equal (alist-get 'id p)
+                                        (alist-get 'projectId
+                                                   (alist-get 'thread value))))
+                               projects))))))
+
 (defun -initial-selection (session)
   "Choose the provider and model of SESSION from its config and the defaults."
   (let* ((config (cdr (egent--session-provider session)))
