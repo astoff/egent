@@ -238,6 +238,19 @@ Set this variable to change the default behavior, or use the command
 `egent-send-immediately' to steer the agent just once."
   :type 'boolean)
 
+(defcustom egent-logging-level 0
+  "How much Egent logs, a number between 0 and 4.
+The levels are 0 for nothing, 1 for errors, 2 for warnings, 3 for
+informational messages and 4 for debugging information, which includes
+the traffic with the agents.  Each level includes the previous ones.
+The messages go to the buffer \"*egent-log*\"."
+  :type '(choice (const :tag "Nothing" 0)
+                 (const :tag "Errors" 1)
+                 (const :tag "Warnings" 2)
+                 (const :tag "Information" 3)
+                 (const :tag "Debugging" 4))
+  :safe (lambda (value) (and (integerp value) (<= 0 value 4))))
+
 (defgroup egent-faces nil
   "Faces used by Egent."
   :group 'egent)
@@ -307,19 +320,6 @@ Set this variable to change the default behavior, or use the command
     (text "[running]" :face warning))
   "Icon of a running tool call in session buffers."
   :version "0.1")
-
-(defcustom egent-logging-level 0
-  "How much Egent logs, a number between 0 and 4.
-The levels are 0 for nothing, 1 for errors, 2 for warnings, 3 for
-informational messages and 4 for debugging information, which includes
-the traffic with the agents.  Each level includes the previous ones.
-The messages go to the buffer \"*egent-log*\"."
-  :type '(choice (const :tag "Nothing" 0)
-                 (const :tag "Errors" 1)
-                 (const :tag "Warnings" 2)
-                 (const :tag "Information" 3)
-                 (const :tag "Debugging" 4))
-  :safe (lambda (value) (and (integerp value) (<= 0 value 4))))
 
 ;;; Helpers
 
@@ -1517,46 +1517,7 @@ REASON is the stop reason, or nil if the turn failed with ERR."
       (-refresh-session-menus session)
       (-next-prompt session))))
 
-;;; Files
-
-;; Agents may ask to read and write files through the client, so that
-;; they see what is in Emacs buffers rather than on disk.
-
-(defun -read-text-file (file &optional line limit)
-  "Return the contents of FILE, as shown in Emacs if it is visited.
-If LINE is non-nil, start at that line (counting from 1).  If LIMIT is
-non-nil, return at most that many lines."
-  (with-temp-buffer
-    (if-let* ((buffer (find-buffer-visiting file)))
-        (insert (with-current-buffer buffer
-                  (save-restriction
-                    (widen)
-                    (buffer-substring-no-properties (point-min) (point-max)))))
-      (insert-file-contents file))
-    (when (and line (> line 1))
-      (goto-char (point-min))
-      (forward-line (1- line))
-      (delete-region (point-min) (point)))
-    (when limit
-      (goto-char (point-min))
-      (forward-line limit)
-      (delete-region (point) (point-max)))
-    (buffer-string)))
-
-(defun -write-text-file (file content)
-  "Write CONTENT to FILE and update any buffer visiting it.
-Signal an error if the visiting buffer has unsaved changes."
-  (let ((buffer (find-buffer-visiting file)))
-    (when (and buffer (buffer-modified-p buffer))
-      (error "%s has unsaved changes in Emacs" file))
-    (make-directory (file-name-directory (expand-file-name file)) t)
-    (let ((coding-system-for-write 'utf-8))
-      (write-region content nil file nil 'silent))
-    (when buffer
-      (with-current-buffer buffer
-        (revert-buffer t t t)))))
-
-;;; Major mode
+;;; Session buffer
 
 (defun -prompt-string ()
   "Return the prompt, with the properties of a comint prompt."
@@ -1730,14 +1691,13 @@ This intended as a member of `completion-at-point-functions'."
          ('dead ":Terminated"))
        (when (plusp queued) (format "[%s queued]" queued))))))
 
-(defun -setting-value-name (session id)
-  "Return the display name of the current value of setting ID of SESSION.
-Return nil if SESSION has no such setting."
-  (unless (eq (-session-status session) 'starting)
-    (when-let* ((setting (cdr (assoc id (-session-get-options session)))))
-      (let ((value (alist-get 'value setting)))
-        (or (alist-get 'name (cdr (assoc value (alist-get 'options setting))))
-            value)))))
+(defun -choice-name (choices value-id)
+  "Return the display name of VALUE-ID, a value among CHOICES, as a string.
+CHOICES is as in the `options' entry of the result of
+`egent--session-get-options'.  Return nil if VALUE-ID is nil, that is,
+if there is no value."
+  (or (alist-get 'name (cdr (assoc value-id choices)))
+      (and value-id (format "%s" value-id))))
 
 (defvar -header-line-separator " · ")
 
@@ -1757,15 +1717,19 @@ Return the empty string if TEXT is nil."
   "Return the mode item of the header line."
   (with-memoization (alist-get 'mode -session-cache)
     (-header-line-item
-     (when-let* ((mode (-setting-value-name -session "mode")))
-       (concat "mode: " mode)))))
+     (unless (eq (-session-status -session) 'starting)
+       (let-alist (cdr (assoc "mode" (-session-get-options -session)))
+         (when .value
+           (concat "mode: " (-choice-name .options .value))))))))
 
 (defun -header-line-model ()
   "Return the model item of the header line."
   (with-memoization (alist-get 'model -session-cache)
     (-header-line-item
-     (when-let* ((model (-setting-value-name -session "model")))
-       (concat "model: " model)))))
+     (unless (eq (-session-status -session) 'starting)
+       (let-alist (cdr (assoc "model" (-session-get-options -session)))
+         (when .value
+           (concat "model: " (-choice-name .options .value))))))))
 
 (defun -header-line-context ()
   "Return the context usage item of the header line."
@@ -1861,42 +1825,39 @@ waits for the answer to a permission request or question, input answers
 it instead.
 \\{egent-session-mode-map}"
   :interactive nil
-  (setq-local comint-use-prompt-regexp nil
-              comint-prompt-read-only t
-              comint-process-echoes nil
-              comint-input-sender #'-send-input
-              comint-get-old-input #'-old-input
-              comint-input-ring-size 200
-              comint-input-ignoredups t
-              mode-line-process '(:eval (-mode-line-process))
-              header-line-format '-header-line-format)
-  (setq list-buffers-directory default-directory
-        -output-marker (point-min-marker)
-        -blocks (make-hash-table :test #'equal)
-        -pending-elicitations nil)
+  (setq header-line-format '-header-line-format)
+  (setq list-buffers-directory default-directory)
+  (setq -blocks (make-hash-table :test #'equal))
+  (setq -output-marker (point-min-marker))
   (set-marker-insertion-type -output-marker t)
   (add-to-invisibility-spec '(egent-hidden . t))
-  (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
-  (add-hook 'interrupt-process-functions #'-interrupt-process -90 t)
-  (setq-local indent-line-function #'ignore)
-  (setq-local filter-buffer-substring-function #'-filter-buffer-substring)
   ;; Font lock never fontifies session buffers, since it would remove the
   ;; `face' properties we put on blocks.  Markdown is rendered when it is
   ;; displayed, by a function we register with jit-lock.
-  (setq-local font-lock-defaults nil
-              jit-lock-contextually nil)
+  (setq font-lock-defaults nil)
+  (setq-local jit-lock-contextually nil)
   (jit-lock-register #'-fontify-region)
+  ;; Completion
+  (setq-local indent-line-function #'ignore)
   (add-hook 'completion-at-point-functions #'-completion-at-point nil t)
+  ;; Killing and yanking
+  (setq-local filter-buffer-substring-function #'-filter-buffer-substring)
   (make-local-variable 'yank-excluded-properties)
   (cl-pushnew 'face yank-excluded-properties)
   (visual-line-mode 1)
-  ;; As in ielm, a process provides the process mark and the
+  ;; Comint stuff
+  (setq-local comint-use-prompt-regexp nil)
+  (setq-local comint-get-old-input #'-old-input)
+  (setq-local comint-input-sender #'-send-input)
+  (setq mode-line-process '(:eval (-mode-line-process)))
+  (add-hook 'interrupt-process-functions #'-interrupt-process -90 t)
+  (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
+  ;; As in ielm, a dummy process provides the process mark and the
   ;; machinery behind `comint-send-input'.  The actual communication
   ;; happens elsewhere.
   (unless (get-buffer-process (current-buffer))
     (make-pipe-process :name "egent" :buffer (current-buffer)
-                       :noquery t :filter #'ignore))
-  (goto-char (point-max)))
+                       :noquery t :filter #'ignore)))
 
 (defun -filter-buffer-substring (beg end &optional delete)
   "Return the visible text between BEG and END, as a string.
@@ -1925,6 +1886,19 @@ Used as `filter-buffer-substring-function' in session buffers."
     (run-at-time 0 nil #'-refresh-session-menus)))
 
 ;;; Commands
+
+(defun -format-session (template session)
+  "Expand TEMPLATE, a buffer name or prompt, for SESSION.
+TEMPLATE is a function called with SESSION, or a string for
+`format-spec' with the specs described in `egent-buffer-name'."
+  (if (functionp template)
+      (funcall template session)
+    (format-spec
+     template
+     `((?p . ,(symbol-name (car (-session-provider session))))
+       (?d . ,(file-name-nondirectory
+               (directory-file-name (-session-directory session))))
+       (?t . ,(or (-session-title session) "(untitled)"))))))
 
 (defun -providers ()
   "Return the providers of the current context.
@@ -2179,18 +2153,28 @@ starts are queued."
         (-next-prompt session)))
     buffer))
 
-(defun -format-session (template session)
-  "Expand TEMPLATE, a buffer name or prompt, for SESSION.
-TEMPLATE is a function called with SESSION, or a string for
-`format-spec' with the specs described in `egent-buffer-name'."
-  (if (functionp template)
-      (funcall template session)
-    (format-spec
-     template
-     `((?p . ,(symbol-name (car (-session-provider session))))
-       (?d . ,(file-name-nondirectory
-               (directory-file-name (-session-directory session))))
-       (?t . ,(or (-session-title session) "(untitled)"))))))
+(defun egent-rename-session (session title)
+  "Rename SESSION to TITLE.
+Interactively, rename the session at point in a session list, or the
+session of the current session buffer."
+  (interactive
+   (let ((session (cond
+                   ((derived-mode-p 'egent-session-menu-mode)
+                    (buffer-local-value '-session (-session-menu-buffer-at-point)))
+                   ((derived-mode-p 'egent-session-mode) -session)
+                   (t (user-error "Not in a session or session list")))))
+     (list session
+           (read-string "Rename session to: "
+                        nil nil (-session-title session))))
+   egent-session-mode egent-session-menu-mode)
+  (futur-bind (condition-case err
+                  (-session-rename session title)
+                (t (futur-failed err)))
+              #'ignore
+              (lambda (err)
+                (-report-failure session "Renaming the session" err))))
+
+;;;; Prompt queue
 
 (defun -current-session ()
   "Return the session of the current buffer, or signal an error."
@@ -2248,41 +2232,6 @@ Signal an error if the backend does not support steering."
   (interactive nil egent-session-mode)
   (let ((egent-send-immediately t))
     (comint-send-input)))
-
-(defun egent-answer ()
-  "Answer the oldest pending permission request or question of the session."
-  (interactive nil egent-session-mode)
-  (let* ((block (or (car -pending-elicitations)
-                    (user-error "No pending permission request or question")))
-         (data (-block-data block))
-         (options (alist-get 'options data))
-         (names (mapcar (lambda (o) (alist-get 'name o)) options))
-         (table (lambda (string predicate action)
-                  (if (eq action 'metadata)
-                      `(metadata
-                        (category . egent-answer)
-                        (display-sort-function . identity)
-                        (cycle-sort-function . identity)
-                        (annotation-function
-                         . ,(lambda (name)
-                              (when-let*
-                                  ((option (car (any (lambda (o)
-                                                       (equal (alist-get 'name o) name))
-                                                     options)))
-                                   (description (alist-get 'description option)))
-                                (concat "  " description)))))
-                    (complete-with-action action names string predicate))))
-         (prompt (if-let* ((description (alist-get 'description data)))
-                     (concat description " ") "Answer: "))
-         (mustmatch (eq (-block-type block) 'permission))
-         (answer (if (alist-get 'multiple data)
-                     (or (completing-read-multiple prompt table nil mustmatch)
-                         (user-error "No answer given"))
-                   (let ((answer (completing-read prompt table nil mustmatch)))
-                     (when (string-empty-p answer)
-                       (user-error "No answer given"))
-                     answer))))
-    (-resolve-elicitation block answer t)))
 
 ;;;; Forking
 
@@ -2363,14 +2312,9 @@ The possible values, as in the `options' entry of the result of
             (when help "\n  ")
             help)))
 
-(defun -setting-choice-name (obj value-id)
-  "Return the display name of VALUE-ID, a value of the setting OBJ.
-Return nil if VALUE-ID is nil, that is, if the setting has no value."
-  (or (alist-get 'name (cdr (assoc value-id (oref obj choices))))
-      (and value-id (format "%s" value-id))))
-
 (cl-defmethod transient-format-value ((obj -transient-setting))
-  (if-let* ((name (-setting-choice-name obj (oref obj current))))
+  (if-let* ((value-id (oref obj current))
+            (name (-choice-name (oref obj choices) value-id)))
       (propertize name 'face 'transient-value)
     "unset"))
 
@@ -2385,7 +2329,7 @@ Return nil if VALUE-ID is nil, that is, if the setting has no value."
   (concat
    (propertize "[" 'face 'transient-delimiter)
    (mapconcat (lambda (choice)
-                (propertize (-setting-choice-name obj (car choice))
+                (propertize (-choice-name (oref obj choices) (car choice))
                             'face (if (equal (car choice) (oref obj current))
                                       'transient-value
                                     'transient-inactive-value)))
@@ -2398,7 +2342,7 @@ Return nil if VALUE-ID is nil, that is, if the setting has no value."
 
 (cl-defmethod transient-infix-read ((obj -transient-setting-menu))
   (let* ((choices (oref obj choices))
-         (names (mapcar (lambda (c) (cons (-setting-choice-name obj (car c))
+         (names (mapcar (lambda (c) (cons (-choice-name choices (car c))
                                           (car c)))
                         choices))
          (table (lambda (string pred action)
@@ -2417,7 +2361,7 @@ Return nil if VALUE-ID is nil, that is, if the setting has no value."
                     (complete-with-action action names string pred)))))
     (cdr (assoc (completing-read (format "%s: " (oref obj description))
                                  table nil t nil nil
-                                 (-setting-choice-name obj (oref obj current)))
+                                 (-choice-name (oref obj choices) (oref obj current)))
                 names))))
 
 (defun -set-option (session id name value value-name)
@@ -2455,7 +2399,7 @@ NAME and VALUE-NAME are the display names of the option and of VALUE."
                (let* ((obj (transient-suffix-object))
                       (value (transient-infix-read obj)))
                  (-set-option session id (oref obj description)
-                              value (-setting-choice-name obj value))))
+                              value (-choice-name (oref obj choices) value))))
              :class (if (length= .options 2)
                         '-transient-setting-toggle
                       '-transient-setting-menu)
@@ -2486,8 +2430,7 @@ be used as :filter property of a menu item."
            :help ,.description
            ,@(mapcar
               (pcase-lambda (`(,value-id . ,choice))
-                (let ((value-name (or (alist-get 'name choice)
-                                      (format "%s" value-id))))
+                (let ((value-name (-choice-name .options value-id)))
                   `[,value-name
                     ,(lambda ()
                        (interactive)
@@ -2510,6 +2453,43 @@ with completion."
       (user-error "This agent has no settings"))
     (transient-setup '-settings-transient nil nil :scope session)))
 
+;;;; Other commands
+
+(defun egent-answer ()
+  "Answer the oldest pending permission request or question of the session."
+  (interactive nil egent-session-mode)
+  (let* ((block (or (car -pending-elicitations)
+                    (user-error "No pending permission request or question")))
+         (data (-block-data block))
+         (options (alist-get 'options data))
+         (names (mapcar (lambda (o) (alist-get 'name o)) options))
+         (table (lambda (string predicate action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (category . egent-answer)
+                        (display-sort-function . identity)
+                        (cycle-sort-function . identity)
+                        (annotation-function
+                         . ,(lambda (name)
+                              (when-let*
+                                  ((option (car (any (lambda (o)
+                                                       (equal (alist-get 'name o) name))
+                                                     options)))
+                                   (description (alist-get 'description option)))
+                                (concat "  " description)))))
+                    (complete-with-action action names string predicate))))
+         (prompt (if-let* ((description (alist-get 'description data)))
+                     (concat description " ") "Answer: "))
+         (mustmatch (eq (-block-type block) 'permission))
+         (answer (if (alist-get 'multiple data)
+                     (or (completing-read-multiple prompt table nil mustmatch)
+                         (user-error "No answer given"))
+                   (let ((answer (completing-read prompt table nil mustmatch)))
+                     (when (string-empty-p answer)
+                       (user-error "No answer given"))
+                     answer))))
+    (-resolve-elicitation block answer t)))
+
 (defun egent-quit ()
   "Terminate the current session, keeping its buffer."
   (interactive nil egent-session-mode)
@@ -2521,7 +2501,7 @@ with completion."
       (-notice session "Session terminated.")
       (-refresh-session-menus session))))
 
-;;; Session list
+;;; Session menu buffer
 
 ;; The session list shows the open sessions and the sessions saved by
 ;; the providers, which can be resumed from there.
@@ -2722,27 +2702,6 @@ and signal an error otherwise."
   (interactive nil egent-session-menu-mode)
   (kill-buffer (-session-menu-buffer-at-point))
   (-session-menu-print))
-
-(defun egent-rename-session (session title)
-  "Rename SESSION to TITLE.
-Interactively, rename the session at point in a session list, or the
-session of the current session buffer."
-  (interactive
-   (let ((session (cond
-                   ((derived-mode-p 'egent-session-menu-mode)
-                    (buffer-local-value '-session (-session-menu-buffer-at-point)))
-                   ((derived-mode-p 'egent-session-mode) -session)
-                   (t (user-error "Not in a session or session list")))))
-     (list session
-           (read-string "Rename session to: "
-                        nil nil (-session-title session))))
-   egent-session-mode egent-session-menu-mode)
-  (futur-bind (condition-case err
-                  (-session-rename session title)
-                (t (futur-failed err)))
-              #'ignore
-              (lambda (err)
-                (-report-failure session "Renaming the session" err))))
 
 (defvar-keymap egent-session-menu-mode-map
   :doc "Keymap for `egent-session-menu-mode'."

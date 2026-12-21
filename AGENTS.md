@@ -2,6 +2,7 @@
 - If told "review in stash", look at the latest git stash. It will contain comments and code changes for you to consider (but not directly copy to the codebase).
 - Private symbols start with `-`.  In egent.el, this is expanded via the shorthand mechanism to the usual `egent--` prefix.  In an extension library egent-ext.el, the `-` prefix is expanded to `egent-ext--` and symbols from egent.el are referred to in full.
 - Public symbols are always written in full and have the `egent-` prefix.
+- Files are split into sections (lines starting with ;;;), make a reasonable choice of section for new additions.
 - Use the term "filename", not "path".
 
 ## Coding style
