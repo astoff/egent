@@ -871,6 +871,8 @@ there is no such block."
               ((-block-streaming block)))
     (setf (-block-streaming block) nil)
     (when (eq (-block-type block) 'user)
+      (comint-add-to-input-history
+       (string-trim (alist-get 'text (-block-data block))))
       (-redisplay-block block))))
 
 (defun -scroll-to-bottom-maybe ()
@@ -1291,6 +1293,9 @@ grows, rather than chunks.  TYPE is as in `egent--insert-chunk' and
 TEXT the text so far.  FINAL non-nil means the message is complete."
   (-with-session-buffer session
     (let ((block (gethash (cons type id) -blocks)))
+      (when (and final (eq type 'user)
+                 (or (not block) (-block-streaming block)))
+        (comint-add-to-input-history (string-trim text)))
       (if (not block)
           (-add-block type `((text . ,text))
                       (cons type id)
