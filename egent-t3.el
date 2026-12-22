@@ -1005,7 +1005,7 @@ Return a futur."
                     (alist-get 'options selection))
             (-session-runtime-mode session) (alist-get 'runtimeMode config))
       (setf (-session-interaction-mode session) nil)
-      (egent--refresh-session-menus session)
+      (egent--refresh-menus session)
       (futur-let* ((value <- (-pump session)))
         (setf (-session-latest-run session)
               (alist-get 'latestRunId (alist-get 'thread value)))
@@ -1026,7 +1026,7 @@ Return a futur."
             (if (equal id "mode")
                 (setf (-session-interaction-mode session) value)
               (-apply-option session id value)))
-          (egent--refresh-session-menus session))
+          (egent--refresh-menus session))
         nil))))
 
 (defun -launch (session text)
@@ -1049,7 +1049,7 @@ Return a futur."
           (-session-run session) (alist-get 'runId result))
     ;; The modes can't change from now on.
     (setf (-session-interaction-mode session) nil)
-    (egent--refresh-session-menus session)
+    (egent--refresh-menus session)
     nil))
 
 (cl-defmethod egent--session-send-message ((session -session) text)
@@ -1160,7 +1160,7 @@ Return a futur."
                                     `((threadId . ,id)
                                       (modelSelection
                                        . ,(-model-selection session)))))))
-          (egent--refresh-session-menus session)
+          (egent--refresh-menus session)
           nil))
     (t (futur-failed err))))
 

@@ -852,12 +852,12 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (-test-list-sessions)
       (setq egent-providers saved))))
 
-(ert-deftest egent-session-menu-update-keeps-old-entries ()
+(ert-deftest egent-menu-update-keeps-old-entries ()
   ;; Reverting does not clear the list: the sessions of a provider are
   ;; replaced when its answer arrives, and kept if listing fails.
   (let ((egent-providers '((fake :backend acp :command ("true")))))
     (with-temp-buffer
-      (egent-session-menu-mode)
+      (egent-menu-mode)
       (setq egent--saved-sessions '((fake ((id . "a"))) (gone ((id . "x")))))
       ;; Listing never finishes, so nothing changes behind our back.
       (cl-letf (((symbol-function 'egent--provider-sessions)
@@ -879,7 +879,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (egent-list-sessions)
       (unwind-protect
           (with-current-buffer "*Egent Sessions*"
-            (-wait (lambda () (zerop egent--session-menu-pending)))
+            (-wait (lambda () (zerop egent--menu-pending)))
             (goto-char (point-min))
             ;; The open session comes first, being the most recent.
             (should (string-match-p "^ idle +[0-9:]+ .* fake +/"
@@ -893,7 +893,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
             (should (string-match-p "^ inactive +2026-11-27 +Old session +fake "
                                     (buffer-substring (pos-bol) (pos-eol))))
             ;; Resume it.
-            (egent-session-menu-visit)
+            (egent-menu-visit)
             (let ((-session egent--session))
               (unwind-protect
                   (progn
@@ -915,7 +915,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                     ;; In the list, point follows the resumed session,
                     ;; which is now open and second.
                     (with-current-buffer "*Egent Sessions*"
-                      (egent--session-menu-print)
+                      (egent--menu-print)
                       (should (equal (tabulated-list-get-id) '(fake . "stored-1")))
                       (should (= (line-number-at-pos) 2))
                       (should (string-match-p "^ idle "
@@ -987,7 +987,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                   (should-not list-buffers-directory)
                   (should-not egent-default-provider)
                   (should-not list-buffers-directory)
-                  (should (= (length (egent--session-menu-entries)) 3))))
+                  (should (= (length (egent--menu-entries)) 3))))
               ;; 2. All directories, but only the default providers.
               (let ((saved (default-value 'egent-default-provider)))
                 (unwind-protect
@@ -999,11 +999,11 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                         (should (equal default-directory (expand-file-name "~/")))
                         (should-not list-buffers-directory)
                         (should (equal egent-default-provider '(b a)))
-                        (should (= (length (egent--session-menu-entries)) 3)))
+                        (should (= (length (egent--menu-entries)) 3)))
                       (setq-default egent-default-provider 'a)
                       (egent-list-sessions)
                       (with-current-buffer "*Egent Sessions*"
-                        (should (equal (mapcar #'car (egent--session-menu-entries))
+                        (should (equal (mapcar #'car (egent--menu-entries))
                                        '((a . "a"))))))
                   (setq-default egent-default-provider saved)))
               ;; 3. A directory, and the providers of its dir-locals,
@@ -1019,14 +1019,14 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                     (should (equal list-buffers-directory root))
                     (should (equal egent-default-provider '(b c)))
                     ;; Only the open session of provider b inside ROOT.
-                    (let ((entries (egent--session-menu-entries)))
+                    (let ((entries (egent--menu-entries)))
                       (should (= (length entries) 1))
                       (should (equal (car (car entries)) '(b . "b"))))))))
           (dolist (dir (list root outside))
             (delete-directory dir t))
           (mapc #'kill-buffer (delq nil buffers)))))))
 
-(ert-deftest egent-session-menu-revert-follows-providers ()
+(ert-deftest egent-menu-revert-follows-providers ()
   ;; Changing the buffer-local providers of a session list and
   ;; reverting it lists the sessions of the new providers.
   ;; Futur continuations don't see `let' bindings, so set the global
@@ -1051,19 +1051,19 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                 (egent-list-sessions)
                 (push (get-buffer "*Egent Sessions*") buffers))
               (with-current-buffer "*Egent Sessions*"
-                (-wait (lambda () (zerop egent--session-menu-pending)))
-                (should (equal (sort (mapcar #'car (egent--session-menu-entries))
+                (-wait (lambda () (zerop egent--menu-pending)))
+                (should (equal (sort (mapcar #'car (egent--menu-entries))
                                      :key #'car)
                                '((a . "a") (b . "b"))))
                 (setq-local egent-default-provider 'b)
                 (revert-buffer)
-                (-wait (lambda () (zerop egent--session-menu-pending)))
-                (should (equal (mapcar #'car (egent--session-menu-entries))
+                (-wait (lambda () (zerop egent--menu-pending)))
+                (should (equal (mapcar #'car (egent--menu-entries))
                                '((b . "b"))))
                 (setq-local egent-default-provider '(a b))
                 (revert-buffer)
-                (-wait (lambda () (zerop egent--session-menu-pending)))
-                (should (equal (sort (mapcar #'car (egent--session-menu-entries))
+                (-wait (lambda () (zerop egent--menu-pending)))
+                (should (equal (sort (mapcar #'car (egent--menu-entries))
                                      :key #'car)
                                '((a . "a") (b . "b"))))))
           (setq egent-providers saved)

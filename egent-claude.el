@@ -440,7 +440,7 @@ These carry the results of tool calls."
           (cons tokens window))
         (-session-token-cost session)
         (when cost (cons cost "USD")))
-  (egent--refresh-session-menus session))
+  (egent--refresh-menus session))
 
 (defun -streamed-id (session index)
   "Return the id of the streamed content block INDEX of SESSION.
@@ -488,7 +488,7 @@ known yet."
       ("status"
        (when .permissionMode
          (setf (-session-mode session) .permissionMode)
-         (egent--refresh-session-menus session)))
+         (egent--refresh-menus session)))
       ("session_title_changed"
        (when .title (egent--update-title session .title)))
       ("compact_boundary"
@@ -724,7 +724,7 @@ ID is the id of the control request."
     (when (and (stringp .session_id)
                (not (equal .session_id (egent--session-id session))))
       (setf (egent--session-id session) .session_id)
-      (egent--refresh-session-menus session))
+      (egent--refresh-menus session))
     (pcase .type
       ("stream_event" (-handle-stream-event session frame))
       ("assistant" (-handle-assistant session frame))
@@ -993,7 +993,7 @@ it does.  The mode in the provider configuration is always included."
 (defun -refresh-modes (session)
   "Update the modes SESSION offers, after the model changed.
 If the current mode is no longer available, switch to the fallback."
-  (egent--refresh-session-menus session)
+  (egent--refresh-menus session)
   (let ((modes (-available-modes session)))
     (when (and (-session-mode session)
                (not (assoc (-session-mode session) modes)))
@@ -1028,7 +1028,7 @@ Return a futur that completes when done."
                           (alist-get 'commands init))))
          (_ (setf (-session-mode session)
                   (alist-get 'current_permission_mode init)))
-         (_ (egent--refresh-session-menus session))
+         (_ (egent--refresh-menus session))
          (_ <- (and resuming (-replay session)))
          (_ <- (-configure session)))
       t)))
@@ -1172,7 +1172,7 @@ original."
     ("mode"
      (futur-let* ((_ <- (-control session "set_permission_mode" :mode value)))
        (setf (-session-mode session) value)
-       (egent--refresh-session-menus session)))
+       (egent--refresh-menus session)))
     ("model"
      (futur-let* ((_ <- (-control session "set_model" :model value)))
        (setf (-session-model session) value)

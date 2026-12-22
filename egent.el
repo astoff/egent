@@ -923,7 +923,7 @@ scroll such that point is on the last line."
 
 ;;;; Inserting blocks
 
-(defvar-keymap -header-map
+(defvar-keymap -block-title-map
   :doc "Keymap active on the header of collapsible blocks."
   "TAB" #'egent-toggle-block
   "RET" #'egent-toggle-block)
@@ -959,7 +959,7 @@ placeholder in the buffer."
 LABEL gets FACE, or `egent-activity' by default, under its own faces."
   (let ((start (point)))
     (insert label)
-    (put-text-property start (point) 'keymap -header-map)
+    (put-text-property start (point) 'keymap -block-title-map)
     (add-face-text-property start (point) (or face 'egent-activity) t)))
 
 (defun -insert-button (label action data help &optional full)
@@ -1529,7 +1529,7 @@ The buffer name and the prompt reflect the title."
                                 (string-remove-prefix name (buffer-name)))
           (rename-buffer name t)))
       (-update-prompt))
-    (-refresh-session-menus session)))
+    (-refresh-menus session)))
 
 (defun -insert-chunk (session type text id)
   "Append TEXT, a chunk of a streamed message, to a block in SESSION's buffer.
@@ -1679,7 +1679,7 @@ prompt, as when it was given with a button or `egent-answer'."
       (-cancel-elicitations)
       (-notice session (format "Agent terminated: %s" (string-trim reason))
                'egent-error))
-    (-refresh-session-menus session)))
+    (-refresh-menus session)))
 
 ;;; Prompt turns
 
@@ -1717,7 +1717,7 @@ In the buffer, if DISCARDED, the input is struck through."
       (setf (-session-updated session) (let ((current-time-list nil))
                                          (current-time)))
       (setf (-session-status session) 'busy)
-      (-refresh-session-menus session)
+      (-refresh-menus session)
       (let ((turn (condition-case err
                       (-session-send-message session text)
                     (t (futur-failed err)))))
@@ -1750,7 +1750,7 @@ REASON is the stop reason, or nil if the turn failed with ERR."
                        (format "Prompt turn ended: %s"
                                (string-replace "_" " " (format "%s" reason)))
                        'egent-error))))
-      (-refresh-session-menus session)
+      (-refresh-menus session)
       (-next-prompt session))))
 
 ;;; Commands
@@ -1792,7 +1792,7 @@ prefix argument, also ask for a directory."
                                    (equal name (alist-get 'title saved))))
                              (-saved-sessions provider directory)))))
          (open (when saved
-                 (-session-menu-entry-buffer
+                 (-menu-entry-buffer
                   (cons provider (alist-get 'id saved))))))
     (pop-to-buffer
      (or open
@@ -1832,7 +1832,7 @@ starts are queued."
       (-notice session (format "%s %s in %s…"
                                (if id "Resuming" "Starting")
                                provider (abbreviate-file-name directory))))
-    (-refresh-session-menus session)
+    (-refresh-menus session)
     (futur-let* ((_ <- (condition-case err
                            (-session-start session)
                          (t (futur-failed err)))))
@@ -1840,11 +1840,11 @@ starts are queued."
                   (-report-failure session "Starting the session" err)
                   (setf (-session-status session) 'dead)
                   (-session-close session)
-                  (-refresh-session-menus session))
+                  (-refresh-menus session))
       (unless (eq (-session-status session) 'dead)
         (setf (-session-status session) 'ready)
         (-notice session (if id "Session resumed." "Session started."))
-        (-refresh-session-menus session)
+        (-refresh-menus session)
         (-next-prompt session)))
     buffer))
 
@@ -1854,14 +1854,14 @@ Interactively, rename the session at point in a session list, or the
 session of the current session buffer."
   (interactive
    (let ((session (cond
-                   ((derived-mode-p 'egent-session-menu-mode)
-                    (buffer-local-value '-session (-session-menu-buffer-at-point)))
+                   ((derived-mode-p 'egent-menu-mode)
+                    (buffer-local-value '-session (-menu-buffer-at-point)))
                    ((derived-mode-p 'egent-session-mode) -session)
                    (t (user-error "Not in a session or session list")))))
      (list session
            (read-string "Rename session to: "
                         nil nil (-session-title session))))
-   egent-session-mode egent-session-menu-mode)
+   egent-session-mode egent-menu-mode)
   (futur-bind (condition-case err
                   (-session-rename session title)
                 (t (futur-failed err)))
@@ -1890,13 +1890,13 @@ session of the current session buffer, at point.
 Return a futur of the buffer of the new session."
   (interactive
    (list (cond
-          ((derived-mode-p 'egent-session-menu-mode)
+          ((derived-mode-p 'egent-menu-mode)
            (pcase (or (tabulated-list-get-id) (user-error "No session here"))
              (`(,_ . ,_) (tabulated-list-get-id))
              (_ (user-error "This session has not started yet"))))
           ((derived-mode-p 'egent-session-mode) (point-marker))
           (t (user-error "Not in a session or session list"))))
-   egent-session-mode egent-session-menu-mode)
+   egent-session-mode egent-menu-mode)
   (futur-let*
       ((`(,provider ,session-id ,fork-point)
         (pcase source
@@ -2296,7 +2296,7 @@ Used as `filter-buffer-substring-function' in session buffers."
     (-cancel-elicitations)
     (setf (-session-status -session) 'dead)
     (-session-close -session)
-    (run-at-time 0 nil #'-refresh-session-menus)))
+    (run-at-time 0 nil #'-refresh-menus)))
 
 ;;;; Prompt queue
 
@@ -2315,7 +2315,7 @@ prevent the default function from signaling the dummy process."
         (message "No prompt turn to cancel")
       (-with-session-buffer session (-cancel-elicitations))
       (-session-cancel session))
-    (-refresh-session-menus session)
+    (-refresh-menus session)
     t))
 
 (defun egent-clear-queue (&optional arg)
@@ -2339,7 +2339,7 @@ agent right away, as steering prompts."
       (-dequeue entry session (not arg)))
     (message "%s %s queued prompt%s" (if arg "Sent" "Discarded")
              (length queue) (if (length= queue 1) "" "s"))
-    (-refresh-session-menus session)))
+    (-refresh-menus session)))
 
 (defun egent-send-immediately ()
   "Steer the agent by sending a prompt right away.
@@ -2434,7 +2434,7 @@ NAME and VALUE-NAME are the display names of the option and of VALUE."
                (t (futur-failed err)))))
     :on-error (lambda (err)
                 (-report-failure session "Setting the option" err))
-    (-refresh-session-menus session)
+    (-refresh-menus session)
     (message "%s set to `%s'" name value-name)
     nil))
 
@@ -2570,9 +2570,9 @@ block does."
       (setf (-session-status session) 'dead)
       (-session-close session)
       (-notice session "Session terminated.")
-      (-refresh-session-menus session))))
+      (-refresh-menus session))))
 
-;;; Session menu buffer
+;;; Menu buffer
 
 ;; The session list shows the open sessions and the sessions saved by
 ;; the providers, which can be resumed from there.
@@ -2586,7 +2586,7 @@ block does."
   "Alist (PROVIDER . SESSIONS) of the saved sessions in the session list.
 SESSIONS is a list of alists, as returned by `egent--provider-sessions'.")
 
-(defvar-local -session-menu-pending 0
+(defvar-local -menu-pending 0
   "Number of providers whose saved sessions are being listed.")
 
 (defun -session-state (session)
@@ -2611,7 +2611,7 @@ The result has a property `egent-time' with TIME as a float, for sorting."
                    time)
                   'egent-time (float-time time)))))
 
-(defun -session-menu-time< (a b)
+(defun -menu-time< (a b)
   "Return non-nil if the session list entry A was updated before B."
   (let ((time (lambda (entry)
                 (or (get-text-property 0 'egent-time (aref (cadr entry) 1)) 0))))
@@ -2649,7 +2649,7 @@ has no id yet."
                 (if-let* ((directory (alist-get 'directory saved)))
                     (abbreviate-file-name directory) ""))))
 
-(defun -session-menu-includes-p (session)
+(defun -menu-includes-p (session)
   "Return non-nil if the session list in the current buffer shows SESSION.
 If the buffer of SESSION was killed, its directory is unknown, so assume
 that this list may have shown it."
@@ -2659,12 +2659,12 @@ that this list may have shown it."
                (file-in-directory-p (-session-directory session)
                                     list-buffers-directory)))))
 
-(defun -session-menu-entries ()
+(defun -menu-entries ()
   "Return the entries of the session list, for `tabulated-list-entries'."
   (let* ((open (seq-filter
                 (lambda (buffer)
                   (when-let* ((session (buffer-local-value '-session buffer)))
-                    (-session-menu-includes-p session)))
+                    (-menu-includes-p session)))
                 (buffer-list)))
          (ids (mapcar (lambda (buffer)
                         (let ((session (buffer-local-value '-session buffer)))
@@ -2688,9 +2688,9 @@ provider as its answer comes in."
     (setq -saved-sessions (seq-filter (lambda (entry)
                                         (assq (car entry) (-providers)))
                                       -saved-sessions))
-    (setq -session-menu-pending 0)
+    (setq -menu-pending 0)
     (dolist (provider (-providers))
-      (incf -session-menu-pending)
+      (incf -menu-pending)
       (futur-let*
           ((name (car provider))
            (default-directory (or directory default-directory))
@@ -2710,14 +2710,14 @@ They replace those shown before, unless FAILED, in which case the old
 ones stay."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (decf -session-menu-pending)
+      (decf -menu-pending)
       (unless failed
         (setf (alist-get provider -saved-sessions nil t) sessions))
-      (-session-menu-print)
+      (-menu-print)
       (force-mode-line-update)))
   nil)
 
-(defun -session-menu-entry-buffer (id)
+(defun -menu-entry-buffer (id)
   "Return the buffer of the open session whose session list entry is ID.
 Return nil if the session is not open."
   (pcase id
@@ -2729,16 +2729,16 @@ Return nil if the session is not open."
                         (equal (-session-id session) session-id))))
                (buffer-list))))))
 
-(defun -session-menu-buffer-at-point (&optional ensure)
+(defun -menu-buffer-at-point (&optional ensure)
   "Return the buffer of the session at point, optionally opening it.
 If the session at point is not open, resume it when ENSURE is non-nil
 and signal an error otherwise."
   (let ((id (or (tabulated-list-get-id) (user-error "No session here"))))
-    (or (-session-menu-entry-buffer id)
+    (or (-menu-entry-buffer id)
         (unless ensure (user-error "No open session here"))
         (pcase id
           ((pred bufferp)
-           (-session-menu-print)
+           (-menu-print)
            (user-error "The session buffer has been killed"))
           (`(,provider . ,session-id)
            (let ((saved (car (any (lambda (saved)
@@ -2752,40 +2752,40 @@ and signal an error otherwise."
                            session-id
                            (alist-get 'title saved))))))))
 
-(defun egent-session-menu-visit ()
+(defun egent-menu-visit ()
   "Show the session at point, resuming it if it is saved."
-  (interactive nil egent-session-menu-mode)
-  (pop-to-buffer (-session-menu-buffer-at-point t)))
+  (interactive nil egent-menu-mode)
+  (pop-to-buffer (-menu-buffer-at-point t)))
 
-(defun egent-session-menu-display ()
+(defun egent-menu-display ()
   "Show the session at point in another window, without selecting it."
-  (interactive nil egent-session-menu-mode)
-  (display-buffer (-session-menu-buffer-at-point t) t))
+  (interactive nil egent-menu-mode)
+  (display-buffer (-menu-buffer-at-point t) t))
 
-(defun egent-session-menu-quit-session ()
+(defun egent-menu-quit-session ()
   "Terminate the session at point, keeping its buffer."
-  (interactive nil egent-session-menu-mode)
-  (with-current-buffer (-session-menu-buffer-at-point)
+  (interactive nil egent-menu-mode)
+  (with-current-buffer (-menu-buffer-at-point)
     (egent-quit)))
 
-(defun egent-session-menu-kill-buffer ()
+(defun egent-menu-kill-buffer ()
   "Kill the buffer of the session at point, terminating the session."
-  (interactive nil egent-session-menu-mode)
-  (kill-buffer (-session-menu-buffer-at-point))
-  (-session-menu-print))
+  (interactive nil egent-menu-mode)
+  (kill-buffer (-menu-buffer-at-point))
+  (-menu-print))
 
-(defvar-keymap egent-session-menu-mode-map
-  :doc "Keymap for `egent-session-menu-mode'."
-  "RET" #'egent-session-menu-visit
-  "o" #'egent-session-menu-display
-  "C-o" #'egent-session-menu-display
-  "k" #'egent-session-menu-quit-session
-  "D" #'egent-session-menu-kill-buffer
+(defvar-keymap egent-menu-mode-map
+  :doc "Keymap for `egent-menu-mode'."
+  "RET" #'egent-menu-visit
+  "o" #'egent-menu-display
+  "C-o" #'egent-menu-display
+  "k" #'egent-menu-quit-session
+  "D" #'egent-menu-kill-buffer
   "R" #'egent-rename-session
   "F" #'egent-fork-session)
 
-(easy-menu-define nil egent-session-menu-mode-map
-  "Menu for `egent-session-menu-mode'."
+(easy-menu-define nil egent-menu-mode-map
+  "Menu for `egent-menu-mode'."
   '("Egent"
     ["Refresh" revert-buffer
      :help "Reload the list of saved sessions"]
@@ -2794,43 +2794,43 @@ and signal an error otherwise."
     "---"
     ["Customize Egent" (customize-group 'egent)]))
 
-(defun -session-menu-context-menu (menu click)
+(defun -menu-context-menu (menu click)
   "Context menu for the session at CLICK in a session list.
 MENU and CLICK are as expected of a member of `context-menu-functions'."
   (mouse-set-point click)
   (when (tabulated-list-get-id)
-    (dolist (item '(["Visit Session" egent-session-menu-visit
+    (dolist (item '(["Visit Session" egent-menu-visit
                      :help "Show the session at point, resuming it if it is saved"]
-                    ["Display Session" egent-session-menu-display
+                    ["Display Session" egent-menu-display
                      :help "Show the session at point in another window"]
                     ["Rename Session" egent-rename-session]
                     ["Fork Session" egent-fork-session]
-                    ["Quit Session" egent-session-menu-quit-session]
-                    ["Kill Buffer" egent-session-menu-kill-buffer]))
+                    ["Quit Session" egent-menu-quit-session]
+                    ["Kill Buffer" egent-menu-kill-buffer]))
       (easy-menu-add-item menu nil item)))
   menu)
 
-(define-derived-mode egent-session-menu-mode tabulated-list-mode
+(define-derived-mode egent-menu-mode tabulated-list-mode
   "Egent Sessions"
   "Major mode for listing Egent sessions.
 The list shows the open sessions and the sessions saved by the
 providers, most recently updated first.
-\\{egent-session-menu-mode-map}"
+\\{egent-menu-mode-map}"
   :interactive nil
   (setq tabulated-list-format [("State" 10 t)
-                               ("Updated" 10 -session-menu-time<)
+                               ("Updated" 10 -menu-time<)
                                ("Title" 40 t)
                                ("Provider" 10 t)
                                ("Directory" 0 t)]
         tabulated-list-sort-key '("Updated" . t)
-        tabulated-list-entries #'-session-menu-entries
+        tabulated-list-entries #'-menu-entries
         tabulated-list-padding 1
-        mode-line-process '(:eval (when (plusp -session-menu-pending) ":Loading")))
+        mode-line-process '(:eval (when (plusp -menu-pending) ":Loading")))
   (add-hook 'tabulated-list-revert-hook #'-list-saved-sessions nil t)
-  (add-hook 'context-menu-functions #'-session-menu-context-menu nil t)
+  (add-hook 'context-menu-functions #'-menu-context-menu nil t)
   (tabulated-list-init-header))
 
-(defun -session-menu-print ()
+(defun -menu-print ()
   "Print the session list in the current buffer.
 Keep point, and the point of the windows showing the buffer, on the
 same session, or move it to the top if the session is gone."
@@ -2847,7 +2847,7 @@ same session, or move it to the top if the session is gone."
            (forward-line 1))
          (if (and id (not (eobp))) (point) (point-min)))))))
 
-(defun -refresh-session-menus (&optional session)
+(defun -refresh-menus (&optional session)
   "Reset the cache of SESSION and redisplay the session lists in windows.
 Call this whenever SESSION changed, in particular when a backend
 updates its title, options, commands or usage.  Skip the lists that do
@@ -2859,9 +2859,9 @@ ask, redisplay all of them and reset no cache."
   (dolist (buffer (delete-dups
                    (mapcar #'window-buffer (window-list-1 nil 'nomini t))))
     (with-current-buffer buffer
-      (when (and (derived-mode-p 'egent-session-menu-mode)
-                 (or (not session) (-session-menu-includes-p session)))
-        (-session-menu-print)))))
+      (when (and (derived-mode-p 'egent-menu-mode)
+                 (or (not session) (-menu-includes-p session)))
+        (-menu-print)))))
 
 ;;;###autoload
 (defun egent-list-sessions (&optional project)
@@ -2899,12 +2899,12 @@ for a directory.  With two prefix arguments, list all sessions."
                                          (project-name project)))
                         (t "*Egent Sessions*")))))
     (with-current-buffer buffer
-      (egent-session-menu-mode)
+      (egent-menu-mode)
       (setq egent-default-provider providers)
       (setq default-directory (or directory (expand-file-name "~/")))
       (setq list-buffers-directory directory)
       (-list-saved-sessions)
-      (-session-menu-print))
+      (-menu-print))
     (pop-to-buffer buffer)))
 
 ;; Local Variables:

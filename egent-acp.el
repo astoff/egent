@@ -228,7 +228,7 @@ The deprecated `modes' are ignored, since agents repeat them among the
 `configOptions'."
   (when-let* ((options (alist-get 'configOptions result)))
     (setf (-session-config-options session) (append options nil))
-    (egent--refresh-session-menus session)))
+    (egent--refresh-menus session)))
 
 (defun -content-text (content)
   "Return the text of an ACP content block CONTENT."
@@ -362,16 +362,16 @@ they come."
                          `(,.name (annotation . ,.input.hint)
                                   (description . ,.description))))
                      .availableCommands))
-       (egent--refresh-session-menus session))
+       (egent--refresh-menus session))
       ("config_option_update"
        (setf (-session-config-options session) (append .configOptions nil))
-       (egent--refresh-session-menus session))
+       (egent--refresh-menus session))
       ("usage_update"
        (setf (-session-token-usage session)
              (when (and .used .size) (cons .used .size))
              (-session-token-cost session)
              (when .cost (cons .cost.amount .cost.currency)))
-       (egent--refresh-session-menus session))
+       (egent--refresh-menus session))
       ("session_info_update"
        (when .title (egent--update-title session .title)))
       (_ (egent--log-warning "Unhandled session update: %S" update)))))
@@ -705,7 +705,7 @@ OPTIONS is a list of values, or of groups of values."
                                     (value . ,(-setting-value option value))))))
            (when-let* ((options (alist-get 'configOptions result)))
              (setf (-session-config-options session) (append options nil))
-             (egent--refresh-session-menus session))
+             (egent--refresh-menus session))
            (set rest)))))))
 
 (cl-defmethod egent--session-close ((session -session))
