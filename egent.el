@@ -551,29 +551,22 @@ OPTIONS is a list whose elements are cons cells (OPTION-ID . VALUE-ID).")
 ;; prompt.  This way the prompt stays available at all times, also
 ;; during a prompt turn.
 
-(cl-defstruct (-block
-               (:constructor -block-make)
-               (:copier nil))
-  "A part of the session buffer displaying one item."
-  (type nil :documentation "\
-One of `message', `thought', `user', `tool', `plan', `permission',
-`question' or `notice'.")
-  (id nil :documentation "\
-Key in `egent--blocks', or nil for blocks that are never looked up
-again, such as notices and streamed chunks.")
-  (data nil :documentation "\
-Type-specific contents, an alist.")
-  (start nil :documentation "\
-Marker at the start of the block.")
-  (end nil :documentation "\
-Marker at the end of the block, without the separator.")
-  (hidden nil :documentation "\
-Non-nil if the details are collapsed.")
-  (streaming nil :documentation "\
-Non-nil while text is being appended in place,
-cf. `egent--append-to-block'.  Only blocks of type `message', `thought'
-and `user' do this, and only their :text changes.  Other blocks, such as
-tool calls, change by being rendered again, by `egent--redisplay-block'."))
+;; A block is a part of the session buffer displaying one item.  It is a
+;; cons (TYPE . ATTRIBUTES), where TYPE is one of `message', `thought',
+;; `user', `tool', `plan', `permission', `question' or `notice', and
+;; ATTRIBUTES is an alist.  What the block shows, such as the text of a
+;; message or the title and content of a tool call, is not kept in the
+;; block, only in the buffer.  The attributes are what the code needs to
+;; know otherwise, depending on the type, and
+;; - `position', a marker at the start of the block, and
+;; - `id', the key in `egent--blocks', which is omitted for blocks that
+;;   are never looked up again, such as notices.
+;; The text of the block has the block as its `egent-block' property, so
+;; the end of the block is where that property ends.  Whether a block is
+;; collapsed is the `egent-collapsed' property of its toggle button.
+;; The functions `egent--insert-TYPE-block' show a block, inserting it or
+;; rendering it again if its id is known.  They keep the identity of the
+;; cons, which the text properties and the buttons refer to.
 
 (defvar-local -output-marker nil
   "Marker where new blocks are inserted, right before the prompt.")
@@ -591,19 +584,36 @@ lines of the block.")
 An elicitation is a request of the agent for the user's answer: a
 permission request or a question.")
 
-(defvar-local -elicitation-count 0
-  "Number of elicitations made in the session, to make block ids.")
-
 (defvar-keymap -header-map
   :doc "Keymap active on the header of collapsible blocks."
   "TAB" #'egent-toggle-block
   "RET" #'egent-toggle-block)
 
+(define-button-type '-toggle
+  'action #'egent-toggle-block
+  'face 'egent-activity)
+
+(defun -show-toggle-icon (button hidden)
+  "Show on the toggle BUTTON the icon of a collapsed block if HIDDEN.
+Otherwise show the icon of an expanded block.  As `outline-minor-mode'
+does, the icon is the `display' property of the button, which covers a
+placeholder in the buffer."
+  (let* ((icon (if hidden 'egent-closed 'egent-open))
+         (elements (icon-elements icon)))
+    (button-put button 'display
+                (or (plist-get elements 'image) (plist-get elements 'string)))
+    (button-put button 'help-echo
+                (get-text-property 0 'help-echo (icon-string icon)))
+    (button-put button 'egent-collapsed hidden)))
+
 (defun -insert-toggle (block)
   "Insert the button that collapses or expands BLOCK, and a space."
-  (insert (propertize (buttonize (icon-string 'egent-open) #'-toggle-block block)
-                      'face 'egent-activity)
-          " "))
+  (let ((start (point)))
+    ;; The button covers the first space, which is its placeholder.
+    (insert "  ")
+    (-show-toggle-icon (make-button start (1+ start) 'type '-toggle
+                                    'button-data block 'evaporate t)
+                       nil)))
 
 (defun -insert-label (label &optional face)
   "Insert LABEL, the rest of the first line of a collapsible block.
@@ -621,7 +631,8 @@ from a button right before it."
     (insert ?\s))
   (let ((start (point)))
     (insert ?\[ (if full label (truncate-string-to-width label 20 nil nil t)) ?\])
-    (buttonize-region start (point) action data help)))
+    (make-button start (point) 'action action 'button-data data
+                 'help-echo help 'evaporate t)))
 
 (defun -insert-body (text &optional face)
   "Insert TEXT as the details of a block, after its first line.
@@ -767,124 +778,6 @@ screen lines, as displayed in a window showing the buffer."
                                     (count-screen-lines
                                      hidden end nil window)))))))))))
 
-(defun -insert-block (block)
-  "Insert the text displaying BLOCK at point."
-  (let ((start (point))
-        (data (-block-data block))
-        (input-start nil))
-    (pcase (-block-type block)
-      ('message
-       (insert (alist-get 'text data)))
-      ('thought
-       (-insert-toggle block)
-       (-insert-label "Thinking")
-       (-insert-body (alist-get 'text data) 'egent-thought))
-      ('user
-       (insert (-prompt-string))
-       (setq input-start (point))
-       (insert (string-trim-right (alist-get 'text data)))
-       (add-face-text-property input-start (point) 'comint-highlight-input)
-       (-abbreviate-prompt input-start (point)))
-      ('tool
-       (let-alist data
-         (-insert-toggle block)
-         (when-let* ((status (-status-string .status)))
-           (insert status))
-         (-insert-label (if (or (null .title) (string-empty-p .title))
-                            (or .kind "Tool call")
-                          .title))
-         (-insert-tool-content .content)))
-      ('plan
-       (-insert-toggle block)
-       (-insert-label "Plan")
-       (-insert-body (mapconcat
-                      (lambda (entry)
-                        (concat (-status-string (plist-get entry :status))
-                                (plist-get entry :content)))
-                      (alist-get 'entries data)
-                      "\n")
-                     'egent-activity))
-      ('permission
-       (let-alist data
-         (insert "Permission request: ")
-         (add-face-text-property start (1- (point)) 'egent-question)
-         (insert .description ?\n)
-         ;; The buttons stay after the answer, but refuse to answer again.
-         (dolist (option .options)
-           (let-alist option
-             (-insert-button .name #'-permission-button (cons block .name)
-                             (format "Answer “%s”" .name))))))
-      ('question
-       (let-alist data
-         (insert (if .name (format "Question (%s):" .name) "Question:"))
-         (add-face-text-property start (point) 'egent-question)
-         (insert ?\s .description)
-         (let* ((char (if .multiple ?■ ?●))
-                (bullet (if (char-displayable-p char) char ?-)))
-           (dolist (option .options)
-             (let-alist option
-               (insert ?\n bullet ?\s .name)
-               (when .description
-                 (let ((start (point)))
-                   (insert "  " .description)
-                   (add-face-text-property start (point) 'egent-activity)))))
-           ;; Whatever the options, the user can answer something else.
-           (when .options
-             (insert ?\n bullet " Something else")))
-         (let ((start (point)))
-           (insert "\n" (substitute-command-keys
-                         (format "Enter %s, \\[complete-symbol] completes."
-                                 (if .multiple
-                                     "one or more comma-separated options"
-                                   "one option"))))
-           (add-face-text-property start (point) 'shadow))))
-      ('notice
-       (let-alist data
-         (insert .text)
-         (add-face-text-property start (point) (or .face 'egent-notice)))))
-    (when (memq (-block-type block) '(thought tool plan permission question))
-      ;; Continuation lines, wrapped or not, are indented.
-      (add-text-properties (1+ start) (point)
-                           `(wrap-prefix ,-block-prefix
-                             line-prefix ,-block-prefix)))
-    (add-text-properties start (point) `(field output egent-block ,block))
-    (when input-start
-      (remove-list-of-text-properties input-start (point) '(field)))))
-
-(defun -block-before (position)
-  "Return the block that ends right before the separator before POSITION.
-POSITION is where a block, or the output marker, is.  Return nil if
-there is no such block."
-  (when (> position (+ (point-min) 2))
-    (get-text-property (- position 3) 'egent-block)))
-
-(defun -last-block ()
-  "Return the block inserted most recently."
-  (-block-before -output-marker))
-
-(defun -finalize-last-block ()
-  "Mark the last block as complete, rendering it again if needed."
-  (when-let* ((block (-last-block))
-              ((-block-streaming block)))
-    (setf (-block-streaming block) nil)
-    (when (eq (-block-type block) 'user)
-      (comint-add-to-input-history
-       (string-trim (alist-get 'text (-block-data block))))
-      (-redisplay-block block))))
-
-(defun -scroll-to-bottom-maybe ()
-  "Scroll to follow output the agent inserted before the prompt.
-In each window showing the buffer with point at the end of the buffer,
-scroll such that point is on the last line."
-  ;; FIXME: this could be used in egent-output-hook, but leads to
-  ;; performance issues.
-  (dolist (window (get-buffer-window-list nil nil t))
-    (when (= (window-point window) (point-max))
-      (with-selected-window window
-        (recenter (- -1 scroll-margin))))))
-
-;;; Output edits and undo
-
 (defun -call-with-output-edit (position function)
   "Call FUNCTION, an edit of the text from POSITION on, without recording undo.
 FUNCTION is called with point at POSITION, and point is restored after.
@@ -894,7 +787,8 @@ entries from POSITION on by the change in the size of the buffer."
   (let ((size (buffer-size))
         (position (if (markerp position) (marker-position position) position)))
     (unwind-protect
-        (let ((buffer-undo-list t))
+        (let ((buffer-undo-list t)
+              (inhibit-read-only t))
           (save-excursion
             (goto-char position)
             (funcall function)))
@@ -926,51 +820,270 @@ Point is restored afterwards.  See `egent--call-with-output-edit'."
   (declare (indent 1) (debug t))
   `(-call-with-output-edit ,position (lambda () ,@body)))
 
-(defun -add-block (type data &optional id streaming)
-  "Insert a new block of TYPE with DATA before the prompt and return it.
-ID and STREAMING are the initial values of these slots.  Thoughts and
-tool calls start collapsed if `egent-collapse-activity' is t."
-  (-finalize-last-block)
-  (when (and (eq egent-collapse-activity 'butlast)
-             (memq type '(thought tool message)))
-    ;; Look back from the last block until a thought, tool call or
-    ;; message; collapse it unless it is a message or already hidden.
-    (let ((activity (-last-block)))
-      (while (and activity
-                  (not (memq (-block-type activity) '(thought tool message))))
-        (setq activity (-block-before (-block-start activity))))
-      (when (and activity
-                 (not (eq (-block-type activity) 'message))
-                 (not (-block-hidden activity)))
-        (-set-block-hidden activity t))))
-  (let ((block (-block-make :type type :id id :data data
-                            :hidden (and (eq egent-collapse-activity t)
-                                         (memq type '(thought tool))
-                                         t)
-                            :streaming streaming))
-        (inhibit-read-only t))
-    (-with-output-edit -output-marker
-      (let ((start (point)))
-        (-insert-block block)
-        (setf (-block-start block) (copy-marker start)
-              (-block-end block) (point-marker))
-        (insert (propertize "\n\n" 'field 'output)))
-      (-collapse-block block))
+(defun -insert-message-block (attributes text)
+  "Show the agent message with ATTRIBUTES, which has TEXT.
+Return the block."
+  (let ((block (-get-block-create 'message attributes)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block)))
+        (insert text)
+        (-finish-block block hidden)))
     (run-hooks 'egent-output-hook)
-    (when id (puthash id block -blocks))
     block))
 
-(defun -redisplay-block (block)
-  "Render BLOCK again, replacing its old contents."
-  (let ((inhibit-read-only t)
-        (start (-block-start block))
-        (end (-block-end block)))
-    (-with-output-edit start
-      (delete-region start end)
-      (-insert-block block)
-      (set-marker end (point))
-      (-collapse-block block))
-    (run-hooks 'egent-output-hook)))
+(defun -insert-thought-block (attributes text)
+  "Show the agent thought with ATTRIBUTES, which has TEXT.
+Return the block."
+  (let ((block (-get-block-create 'thought attributes)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            (start (point)))
+        (-insert-toggle block)
+        (-insert-label "Thinking")
+        (-insert-body text 'egent-thought)
+        ;; Continuation lines, wrapped or not, are indented.
+        (add-text-properties (1+ start) (point)
+                             `(wrap-prefix ,-block-prefix
+                               line-prefix ,-block-prefix))
+        (-finish-block block hidden)))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -insert-user-block (attributes text)
+  "Show the user message with ATTRIBUTES, which has TEXT.
+Return the block."
+  (let ((block (-get-block-create 'user attributes)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            input-start)
+        (insert (-prompt-string))
+        (setq input-start (point))
+        (insert (string-trim-right text))
+        (add-face-text-property input-start (point) 'comint-highlight-input)
+        (-abbreviate-prompt input-start (point))
+        (-finish-block block hidden)
+        ;; Unlike the prompt, the input is not part of the output field.
+        (remove-list-of-text-properties input-start (point) '(field))))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -insert-tool-block (attributes title content)
+  "Show the tool call with ATTRIBUTES, TITLE and CONTENT.
+ATTRIBUTES has the keys `kind', `status' and `files', and CONTENT is a
+list of items, see `-insert-tool-content'.  Return the block."
+  (let ((block (-get-block-create 'tool attributes)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            (start (point)))
+        (let-alist block
+          (-insert-toggle block)
+          (when-let* ((status (-status-string .status)))
+            (insert status))
+          (-insert-label (if (or (null title) (string-empty-p title))
+                             (or .kind "Tool call")
+                           title))
+          (-insert-tool-content content))
+        (add-text-properties (1+ start) (point)
+                             `(wrap-prefix ,-block-prefix
+                               line-prefix ,-block-prefix))
+        (-finish-block block hidden)))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -insert-plan-block (entries)
+  "Show the plan with ENTRIES, plists with keys :content and :status.
+Return the block."
+  (let ((block (-get-block-create 'plan '((id . plan)))))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            (start (point)))
+        (-insert-toggle block)
+        (-insert-label "Plan")
+        (-insert-body (mapconcat
+                       (lambda (entry)
+                         (concat (-status-string (plist-get entry :status))
+                                 (plist-get entry :content)))
+                       entries
+                       "\n")
+                      'egent-activity)
+        (add-text-properties (1+ start) (point)
+                             `(wrap-prefix ,-block-prefix
+                               line-prefix ,-block-prefix))
+        (-finish-block block hidden)))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -insert-permission-block (attributes)
+  "Show the permission request with ATTRIBUTES, and return the block.
+ATTRIBUTES is an alist with the keys `id', which the backend chooses;
+`description', which describes the action; `options', the possible
+answers, a list of alists with the key `name'; and optionally
+`tool-call', the id of the tool call the request is about.  Make the
+request wait for an answer with `-register-elicitation'."
+  (let ((block (-get-block-create 'permission attributes)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            (start (point)))
+        (let-alist block
+          (insert "Permission request: ")
+          (add-face-text-property start (1- (point)) 'egent-question)
+          (insert .description ?\n)
+          ;; The buttons stay after the answer, but refuse to answer again.
+          (dolist (option .options)
+            (let-alist option
+              (-insert-button .name #'-permission-button (cons block .name)
+                              (format "Answer “%s”" .name)))))
+        (add-text-properties (1+ start) (point)
+                             `(wrap-prefix ,-block-prefix
+                               line-prefix ,-block-prefix))
+        (-finish-block block hidden)))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -insert-question-block (attributes)
+  "Show the question with ATTRIBUTES, and return the block.
+ATTRIBUTES is an alist with the keys `id', which the backend chooses;
+`description', the text of the question; `name', a short label of it,
+or nil; `options', the suggested answers, a list of alists with the
+keys `name' and `description'; and `multiple', non-nil if the user can
+choose several options.  The user can also type an arbitrary answer,
+a string or, if `multiple', a list of strings.  Make the question wait
+for an answer with `-register-elicitation'."
+  (let ((block (-get-block-create 'question attributes)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            (start (point)))
+        (let-alist block
+          (insert (if .name (format "Question (%s):" .name) "Question:"))
+          (add-face-text-property start (point) 'egent-question)
+          (insert ?\s .description)
+          (let* ((char (if .multiple ?■ ?●))
+                 (bullet (if (char-displayable-p char) char ?-)))
+            (dolist (option .options)
+              (let-alist option
+                (insert ?\n bullet ?\s .name)
+                (when .description
+                  (let ((start (point)))
+                    (insert "  " .description)
+                    (add-face-text-property start (point) 'egent-activity)))))
+            ;; Whatever the options, the user can answer something else.
+            (when .options
+              (insert ?\n bullet " Something else")))
+          (let ((start (point)))
+            (insert "\n" (substitute-command-keys
+                          (format "Enter %s, \\[complete-symbol] completes."
+                                  (if .multiple
+                                      "one or more comma-separated options"
+                                    "one option"))))
+            (add-face-text-property start (point) 'shadow)))
+        (add-text-properties (1+ start) (point)
+                             `(wrap-prefix ,-block-prefix
+                               line-prefix ,-block-prefix))
+        (-finish-block block hidden)))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -insert-notice-block (text face)
+  "Show TEXT as a notice, with FACE if non-nil.  Return the block."
+  (let ((block (-get-block-create 'notice nil)))
+    (-with-output-edit (alist-get 'position block)
+      (let ((hidden (-clear-block block))
+            (start (point)))
+        (insert text)
+        (add-face-text-property start (point) (or face 'egent-notice))
+        (-finish-block block hidden)))
+    (run-hooks 'egent-output-hook)
+    block))
+
+(defun -block-before (position)
+  "Return the block that ends right before the separator before POSITION.
+POSITION is where a block, or the output marker, is.  Return nil if
+there is no such block."
+  (when (> position (+ (point-min) 2))
+    (get-text-property (- position 3) 'egent-block)))
+
+(defun -scroll-to-bottom-maybe ()
+  "Scroll to follow output the agent inserted before the prompt.
+In each window showing the buffer with point at the end of the buffer,
+scroll such that point is on the last line."
+  ;; FIXME: this could be used in egent-output-hook, but leads to
+  ;; performance issues.
+  (dolist (window (get-buffer-window-list nil nil t))
+    (when (= (window-point window) (point-max))
+      (with-selected-window window
+        (recenter (- -1 scroll-margin))))))
+
+;;; Output edits and undo
+
+(defun -block-end (block)
+  "Return the end of BLOCK, without the separator after it."
+  (let ((start (alist-get 'position block)))
+    (if (eq (get-text-property start 'egent-block) block)
+        (next-single-property-change start 'egent-block nil (point-max))
+      ;; A block without text, so far.
+      start)))
+
+(defun -block-hidden-p (block)
+  "Return non-nil if the details of BLOCK are collapsed."
+  (when-let* ((button (button-at (alist-get 'position block))))
+    (button-get button 'egent-collapsed)))
+
+(defun -get-block-create (type attributes)
+  "Return the block of TYPE with ATTRIBUTES, creating it if needed.
+ATTRIBUTES is an alist.  If it has the key `id', and a block with that
+id exists, that block gets the new ATTRIBUTES.  Otherwise a block with
+ATTRIBUTES is made, with a `position' where its text goes, before the
+prompt, and its separator.  Insert the text of the block at its
+position, see `-clear-block' and `-finish-block'.  Thoughts and tool
+calls start collapsed if `egent-collapse-activity' is t."
+  (let* ((id (alist-get 'id attributes))
+         (attributes (seq-remove (lambda (entry) (eq (car entry) 'position))
+                                 attributes))
+         (block (and id (gethash id -blocks))))
+    (if block
+        (setcdr block (cons (assq 'position (cdr block)) attributes))
+      (setq block (cons type attributes))
+      ;; Collapsing an earlier block changes no text before the output
+      ;; marker, so this edit covers it too.
+      (-with-output-edit -output-marker
+        (when (and (eq egent-collapse-activity 'butlast)
+                   (memq type '(thought tool message)))
+          ;; Look back from the last block until a thought, tool call or
+          ;; message; collapse it unless it is a message or already hidden.
+          (let ((activity (-block-before -output-marker)))
+            (while (and activity
+                        (not (memq (car activity) '(thought tool message))))
+              (setq activity (-block-before (alist-get 'position activity))))
+            (when (and activity
+                       (not (eq (car activity) 'message))
+                       (not (-block-hidden-p activity)))
+              (-collapse-block activity t))))
+        (setf (alist-get 'position (cdr block)) (copy-marker (point)))
+        (insert (propertize "\n\n" 'field 'output)))
+      (when id (puthash id block -blocks)))
+    block))
+
+(defun -clear-block (block)
+  "Delete the text of BLOCK, and return whether it was collapsed.
+A block without text starts collapsed if it is a thought or tool call
+and `egent-collapse-activity' is t.  Call this with point at the
+position of BLOCK, in `-with-output-edit'."
+  (let* ((start (alist-get 'position block))
+         (hidden (if (button-at start)
+                     (-block-hidden-p block)
+                   (and (eq egent-collapse-activity t)
+                        (memq (car block) '(thought tool))
+                        t))))
+    (delete-region start (-block-end block))
+    hidden))
+
+(defun -finish-block (block hidden)
+  "Tie the text inserted at the position of BLOCK to it.
+Collapse BLOCK if HIDDEN.  Call this with point at the end of the text,
+in `-with-output-edit'."
+  (add-text-properties (alist-get 'position block) (point)
+                       `(field output egent-block ,block))
+  (-collapse-block block hidden))
 
 (defun -append-to-block (block string)
   "Insert STRING at the end of BLOCK."
@@ -979,53 +1092,45 @@ tool calls start collapsed if `egent-collapse-activity' is t."
     (-with-output-edit end
       (insert string)
       (add-text-properties end (point) `(field output egent-block ,block))
-      (when (-block-hidden block)
-        (put-text-property end (point) 'invisible 'egent-hidden))
-      (set-marker end (point)))
+      (when (eq (car block) 'thought)
+        (put-text-property end (point) 'face 'egent-thought)
+        (add-text-properties end (point)
+                             `(wrap-prefix ,-block-prefix
+                              line-prefix ,-block-prefix)))
+      (when (-block-hidden-p block)
+        (put-text-property end (point) 'invisible 'egent-hidden)))
     ;; New text can change the meaning of the text before it, such as
     ;; a delimiter that pairs with an earlier one, so render the whole
     ;; of a Markdown block again, as far as it is displayed.
-    (when (eq (-block-type block) 'message)
-      (jit-lock-refontify (-block-start block) end))
+    (when (eq (car block) 'message)
+      (jit-lock-refontify (alist-get 'position block) (-block-end block)))
     (run-hooks 'egent-output-hook)))
 
-(defun -collapse-block (block)
-  "Show BLOCK in the buffer collapsed or expanded, according to its state.
-A collapsed block shows its first line up to the first line break or to
-`fill-column', whichever comes first.  Do nothing for blocks that can't
-be collapsed, which have no toggle button at their start."
+(defun -collapse-block (block hidden)
+  "Show BLOCK in the buffer collapsed if HIDDEN, else expanded.
+The state is recorded as the `egent-collapsed' property of the toggle
+button of BLOCK.  A collapsed block shows its first line up to the first
+line break or to `fill-column', whichever comes first.  Do nothing for
+blocks that can't be collapsed, which have no toggle button at their
+start."
   (let ((inhibit-read-only t)
-        (start (-block-start block))
-        (end (-block-end block)))
-    (when (get-text-property start 'button)
+        (start (alist-get 'position block)))
+    (when-let* ((button (button-at start))
+                ((button-has-type-p button '-toggle)))
+      (-show-toggle-icon button hidden)
+      ;; Touch only the invisibility of collapsing, not the markup
+      ;; hidden by the Markdown renderer.
       (save-excursion
-        ;; Swap the icon of the toggle button, keeping the properties
-        ;; of the button but not the display of the old icon.
-        (let ((button-end (next-single-property-change start 'button nil end))
-              (props (text-properties-at start))
-              (icon (copy-sequence (icon-string (if (-block-hidden block)
-                                                    'egent-closed
-                                                  'egent-open)))))
-          (remove-text-properties 0 (length icon) '(face nil) icon)
-          (while props
-            (unless (eq (car props) 'display)
-              (put-text-property 0 (length icon) (car props) (cadr props) icon))
-            (setq props (cddr props)))
-          (goto-char start)
-          (insert icon)
-          (delete-region (point) (+ (point) (- button-end start))))
-        ;; Touch only the invisibility of collapsing, not the markup
-        ;; hidden by the Markdown renderer.
-        (save-excursion
-          (goto-char start)
+        (goto-char start)
+        (let ((end (-block-end block)))
           (while-let (((< (point) end))
                       (match (text-property-search-forward
                               'invisible 'egent-hidden t)))
             (remove-text-properties (prop-match-beginning match)
                                     (min end (prop-match-end match))
-                                    '(invisible nil))))
-        (when (-block-hidden block)
-          (-hide-block-body block))))))
+                                    '(invisible nil)))))
+      (when hidden
+        (-hide-block-body block)))))
 
 (defun -hide-block-body (block)
   "Make the text of BLOCK after its first line invisible.
@@ -1033,7 +1138,7 @@ Leave alone the text that is invisible already, such as Markdown markup."
   (let ((inhibit-read-only t)
         (end (-block-end block)))
     (save-excursion
-      (goto-char (-block-start block))
+      (goto-char (alist-get 'position block))
       (move-to-column fill-column)
       (let ((from (point)))
         (while (< from end)
@@ -1042,24 +1147,16 @@ Leave alone the text that is invisible already, such as Markdown markup."
               (put-text-property from to 'invisible 'egent-hidden))
             (setq from to)))))))
 
-(defun -set-block-hidden (block hidden)
-  "Collapse BLOCK if HIDDEN, else expand it."
-  (unless (eq (not hidden) (not (-block-hidden block)))
-    (setf (-block-hidden block) hidden)
-    (-with-output-edit (-block-start block)
-      (-collapse-block block))))
-
-(defun -toggle-block (block)
-  "Collapse BLOCK if it is expanded, and vice versa."
-  (-set-block-hidden block (not (-block-hidden block))))
-
-(defun egent-toggle-block ()
-  "Collapse or expand the block at point."
+(defun egent-toggle-block (&optional block)
+  "Collapse or expand the block at point.
+Non-interactively, toggle BLOCK if non-nil, as the toggle button of a
+block does."
   (interactive nil egent-session-mode)
-  (let ((block (get-text-property (point) 'egent-block)))
-    (unless (and block (memq (-block-type block) '(thought tool plan)))
+  (let ((block (or block (get-text-property (point) 'egent-block))))
+    (unless (and block (memq (car block) '(thought tool plan)))
       (user-error "Nothing to toggle here"))
-    (-toggle-block block)))
+    (-with-output-edit (alist-get 'position block)
+      (-collapse-block block (not (-block-hidden-p block))))))
 
 ;;; Markdown
 
@@ -1170,8 +1267,8 @@ Create it if necessary.  Return nil if rendering is not possible."
 Return nil if there is none."
   (or (get-text-property position 'egent-markdown)
       (when-let* ((block (get-text-property position 'egent-block))
-                  ((eq (-block-type block) 'message)))
-        (cons (-block-start block) (-block-end block)))))
+                  ((eq (car block) 'message)))
+        (cons (alist-get 'position block) (-block-end block)))))
 
 (defun -fontify-region (start end)
   "Render the Markdown between START and END.
@@ -1221,7 +1318,7 @@ shares the text and so the text properties."
                             (setq from run-end)))))))))
             ;; Fontifying removed the invisibility of a collapsed block.
             (when-let* ((block (get-text-property pos 'egent-block))
-                        (_ (-block-hidden block)))
+                        (_ (-block-hidden-p block)))
               (with-silent-modifications
                 (-hide-block-body block))))
           (setq pos next)))))
@@ -1235,7 +1332,7 @@ shares the text and so the text properties."
 (defun -notice (session text &optional face)
   "Show TEXT as a notice in SESSION's buffer, with FACE if non-nil."
   (-with-session-buffer session
-    (-add-block 'notice `((text . ,text) (face . ,face)))
+    (-insert-notice-block text face)
     nil))
 
 (defun -update-title (session title)
@@ -1252,57 +1349,44 @@ The buffer name and the prompt reflect the title."
       (-update-prompt))
     (-refresh-session-menus session)))
 
-(defun -insert-chunk (session type text &optional id)
-  "Show TEXT, a chunk of a streamed message, in SESSION's buffer.
-TYPE is `message' for agent messages, `thought' for agent thoughts or
-`user' for user messages (which the agent sends when replaying a
-session).  Consecutive chunks of the same type are joined.  ID, if
-non-nil, identifies the message as it does for `egent--update-message',
-and is used if the chunk starts a new block."
+(defun -insert-chunk (session type text id)
+  "Append TEXT, a chunk of a streamed message, to a block in SESSION's buffer.
+TYPE is `message' for agent messages or `thought' for agent thoughts.
+ID identifies the message as it does for `egent--update-message'.  The
+chunk goes to the block of that message, which is added if it does not
+exist yet."
   (-with-session-buffer session
-    (let ((block (-last-block)))
-      (unless (and block
-                   (eq (-block-type block) type)
-                   (-block-streaming block))
-        (setq block (-add-block type (list (cons 'text ""))
-                                (and id (cons type id)) t)))
-      (let ((old (alist-get 'text (-block-data block))))
-        (setf (alist-get 'text (-block-data block)) (concat old text))
-        (-append-to-block
-         block
-         (if (eq type 'thought)
-             (let ((string (propertize (if (string-empty-p old)
-                                           (concat "\n" text)
-                                         text)
-                                       'face 'egent-thought)))
-               (add-text-properties 0 (length string)
-                                    `(line-prefix ,-block-prefix
-                                      wrap-prefix ,-block-prefix)
-                                    string)
-               string)
-           text))))
+    (let* ((key (cons type id))
+           (block (or (gethash key -blocks)
+                      (pcase type
+                        ('message (-insert-message-block `((id . ,key)) ""))
+                        ('thought (-insert-thought-block `((id . ,key)) ""))))))
+      ;; As in `-insert-body', the text of a thought starts on a new line.
+      (-append-to-block
+       block
+       (if (and (eq type 'thought)
+                (not (save-excursion
+                       (goto-char (alist-get 'position block))
+                       (search-forward "\n" (-block-end block) t))))
+           (concat "\n" text)
+         text)))
     nil))
 
 (defun -update-message (session id type text &optional final)
   "Show or replace the message with ID in SESSION's buffer.
-This is for backends that report the whole text of messages as it
-grows, rather than chunks.  TYPE is as in `egent--insert-chunk' and
-TEXT the text so far.  FINAL non-nil means the message is complete."
+This is for backends that report the whole text of messages, rather than
+chunks.  TYPE is `message' for agent messages, `thought' for agent
+thoughts or `user' for user messages (which the agent sends when
+replaying a session).  FINAL non-nil means the message is complete, which
+adds a user message to the input history."
   (-with-session-buffer session
-    (let ((block (gethash (cons type id) -blocks)))
-      (when (and final (eq type 'user)
-                 (or (not block) (-block-streaming block)))
-        (comint-add-to-input-history (string-trim text)))
-      (if (not block)
-          (-add-block type `((text . ,text))
-                      (cons type id)
-                      (not final))
-        (let ((data (-block-data block)))
-          (unless (and (equal text (alist-get 'text data))
-                       (eq (not final) (-block-streaming block)))
-            (setf (-block-data block) (list (cons 'text text))
-                  (-block-streaming block) (not final))
-            (-redisplay-block block)))))
+    (when (and final (eq type 'user))
+      (comint-add-to-input-history (string-trim text)))
+    (let ((attributes `((id . ,(cons type id)))))
+      (pcase type
+        ('message (-insert-message-block attributes text))
+        ('thought (-insert-thought-block attributes text))
+        ('user (-insert-user-block attributes text))))
     nil))
 
 (defun -revert-file-buffers (files)
@@ -1316,24 +1400,21 @@ TEXT the text so far.  FINAL non-nil means the message is complete."
 
 (defun -update-tool-call (session id props)
   "Show or update the tool call with ID in SESSION's buffer.
-PROPS is an alist with keys `title', `kind', `status' (a string as in
-ACP: \"pending\", \"in_progress\", \"completed\" or \"failed\"),
+PROPS is an alist with the keys `title', `kind', `status' (a string as
+in ACP: \"pending\", \"in_progress\", \"completed\" or \"failed\"),
 `content', a list of items with the details to display (see
 `-insert-tool-content'), and `files', a list of the files the tool call
-affects.  Only the keys with non-nil values change.  When the
-tool call completes, unmodified buffers visiting its files are
+affects.  PROPS is complete, it replaces what was shown before.  When
+the tool call completes, unmodified buffers visiting its files are
 reverted."
   (-with-session-buffer session
-    (let* ((block (gethash (cons 'tool id) -blocks))
-           (old-status (and block (alist-get 'status (-block-data block)))))
-      (if block
-          (progn
-            (pcase-dolist (`(,key . ,value) props)
-              (when value
-                (setf (alist-get key (-block-data block)) value)))
-            (-redisplay-block block))
-        (setq block (-add-block 'tool (seq-filter #'cdr props) (cons 'tool id))))
-      (let-alist (-block-data block)
+    (let ((old-status (alist-get 'status (gethash (cons 'tool id) -blocks))))
+      (let-alist props
+        (-insert-tool-block `((id . ,(cons 'tool id))
+                              (kind . ,.kind)
+                              (status . ,.status)
+                              (files . ,.files))
+                            .title .content)
         (when (and (equal .status "completed")
                    (not (equal old-status "completed")))
           (-revert-file-buffers .files))))
@@ -1343,58 +1424,34 @@ reverted."
   "Show the plan of SESSION, which now consists of ENTRIES.
 Each entry is a plist with keys :content and :status, as in ACP."
   (-with-session-buffer session
-    (if-let* ((block (gethash 'plan -blocks)))
-        (progn
-          (setf (alist-get 'entries (-block-data block)) entries)
-          (-redisplay-block block))
-      (-add-block 'plan (list (cons 'entries entries)) 'plan))
+    (-insert-plan-block entries)
     nil))
 
-(defun -add-elicitation (session type data message)
-  "Show a request of the agent of SESSION that waits for the user's answer.
-TYPE is the block type, `permission' or `question', and DATA the block
-data, without the futur.  MESSAGE is the echo area message telling of
-the request, if the session buffer is not visible.  Return a futur that
-completes with the answer, or nil if the request was cancelled."
-  (futur-new
-   (lambda (futur)
-     (-with-session-buffer session
-       (let ((block (-add-block type
-                                `(,@data (futur . ,futur))
-                                (cons 'elicitation (incf -elicitation-count)))))
-         (setq -pending-elicitations (append -pending-elicitations (list block)))
-         (force-mode-line-update)
-         (unless (get-buffer-window (current-buffer) 'visible)
-           (message "%s %s (in buffer %s)"
-                    (car (-session-provider session)) message (buffer-name)))))
-     nil)))
-
-(defun -request-permission (session request &optional tool-call-id)
-  "Ask the user's permission for an action of the agent of SESSION.
-REQUEST is an alist with the keys `description', which describes the
-action, and `options', the possible answers, a list of alists with the
-key `name'.  TOOL-CALL-ID is the id of the tool call the request is
-about, if any.  Return a futur that completes with the name of the
-chosen option, or nil if the request was cancelled."
-  (-with-session-buffer session
-    (when-let* ((tool (and tool-call-id
-                           (gethash (cons 'tool tool-call-id) -blocks))))
-      (-set-block-hidden tool nil)))
-  (-add-elicitation session 'permission request
-                    (format "requests permission: %s"
-                            (alist-get 'description request))))
-
-(defun -ask-question (session question)
-  "Ask QUESTION to the user on behalf of the agent of SESSION.
-QUESTION is an alist with the keys `description', the text of the
-question; `name', a short label of it, or nil; `options', the suggested
-answers, a list of alists with the keys `name' and `description'; and
-`multiple', non-nil if the user can choose several options.  The user can
-also type an arbitrary answer.  Return a futur that completes with the
-answer, a string or, if `multiple', a list of strings, or nil if the
-question was cancelled."
-  (-add-elicitation session 'question question
-                    (format "asks: %s" (alist-get 'description question))))
+(defun -register-elicitation (block)
+  "Make BLOCK a pending elicitation, which waits for the user's answer.
+BLOCK is a permission request or a question, as shown by
+`-insert-permission-block' or `-insert-question-block'.  If it has the
+attribute `tool-call', the id of the tool call it is about, show the
+details of that tool call.  Return a futur that completes with the
+answer, see `-resolve-elicitation', or with nil if the request was
+cancelled.  Call this in the session buffer."
+  (let ((futur (futur-new #'ignore)))
+    (setf (alist-get 'futur (cdr block)) futur)
+    (when-let* ((id (alist-get 'tool-call block))
+                (tool (gethash (cons 'tool id) -blocks)))
+      (-with-output-edit (alist-get 'position tool)
+        (-collapse-block tool nil)))
+    (setq -pending-elicitations (append -pending-elicitations (list block)))
+    (force-mode-line-update)
+    (unless (get-buffer-window (current-buffer) 'visible)
+      (message "%s %s: %s (in buffer %s)"
+               (car (-session-provider -session))
+               (pcase (car block)
+                 ('permission "requests permission")
+                 ('question "asks"))
+               (alist-get 'description block)
+               (buffer-name)))
+    futur))
 
 (defun -resolve-elicitation (block answer &optional echo)
   "Answer the permission request or question of BLOCK with ANSWER.
@@ -1403,16 +1460,17 @@ answers a list of them.  A question can also be answered with any other
 string.  ANSWER nil means the request was cancelled.
 If ECHO is non-nil, show the answer as if the user had typed it at the
 prompt, as when it was given with a button or `egent-answer'."
-  (let* ((data (-block-data block))
-         (futur (alist-get 'futur data))
+  (let* ((futur (alist-get 'futur block))
          (text (if (listp answer) (string-join answer ", ") answer)))
     (when (memq block -pending-elicitations)
       (setq -pending-elicitations (delq block -pending-elicitations))
       ;; Having a choice marks the request as answered.
-      (setf (alist-get 'choice (-block-data block)) (or answer 'cancelled))
-      (-redisplay-block block)
+      (setf (alist-get 'choice (cdr block)) (or answer 'cancelled))
+      (pcase (car block)
+        ('permission (-insert-permission-block (cdr block)))
+        ('question (-insert-question-block (cdr block))))
       (when (and echo answer)
-        (-add-block 'user `((text . ,text))))
+        (-insert-user-block nil text))
       (force-mode-line-update)
       (futur-deliver-value futur answer))))
 
@@ -1498,7 +1556,6 @@ REASON is the stop reason, or nil if the turn failed with ERR."
       (setf (-session-status session) 'ready))
     (unwind-protect
         (-with-session-buffer session
-          (-finalize-last-block)
           (-cancel-elicitations)
           (remhash 'plan -blocks)
           (cond
@@ -1559,8 +1616,8 @@ BLOCK is a pending permission request or question.  For a permission
 request, TEXT must be the name of an option, ignoring case.
 Return nil if TEXT is not a valid answer."
   (setq text (string-trim text))
-  (let-alist (-block-data block)
-    (pcase (-block-type block)
+  (let-alist block
+    (pcase (car block)
       ('question (if .multiple (split-string text "[ \t]*,[ \t]*" t) text))
       ('permission
        (assoc-string text (mapcar (lambda (o) (alist-get 'name o)) .options)
@@ -1593,7 +1650,7 @@ instead."
               -session
               (format "Answer one of: %s"
                       (mapconcat (lambda (o) (alist-get 'name o))
-                                 (alist-get 'options (-block-data block))
+                                 (alist-get 'options block)
                                  ", "))
               'egent-error)))
           (t
@@ -1666,7 +1723,7 @@ This intended as a member of `completion-at-point-functions'."
      (-pending-elicitations
       (let* ((block (car -pending-elicitations))
              (cands (mapcar (lambda (o) (alist-get 'name o))
-                            (alist-get 'options (-block-data block)))))
+                            (alist-get 'options block))))
         (list start end
               (lambda (string pred action)
                 (if (eq action 'metadata)
@@ -1683,7 +1740,7 @@ This intended as a member of `completion-at-point-functions'."
        (pcase (-session-status -session)
          ('starting ":Starting")
          ('busy (if-let* ((block (car -pending-elicitations)))
-                    (format ":%s" (capitalize (symbol-name (-block-type block))))
+                    (format ":%s" (capitalize (symbol-name (car block))))
                   ":Working"))
          ('dead ":Terminated"))
        (when (plusp queued) (format "[%s queued]" queued))))))
@@ -2457,8 +2514,7 @@ with completion."
   (interactive nil egent-session-mode)
   (let* ((block (or (car -pending-elicitations)
                     (user-error "No pending permission request or question")))
-         (data (-block-data block))
-         (options (alist-get 'options data))
+         (options (alist-get 'options block))
          (names (mapcar (lambda (o) (alist-get 'name o)) options))
          (table (lambda (string predicate action)
                   (if (eq action 'metadata)
@@ -2475,10 +2531,10 @@ with completion."
                                    (description (alist-get 'description option)))
                                 (concat "  " description)))))
                     (complete-with-action action names string predicate))))
-         (prompt (if-let* ((description (alist-get 'description data)))
+         (prompt (if-let* ((description (alist-get 'description block)))
                      (concat description " ") "Answer: "))
-         (mustmatch (eq (-block-type block) 'permission))
-         (answer (if (alist-get 'multiple data)
+         (mustmatch (eq (car block) 'permission))
+         (answer (if (alist-get 'multiple block)
                      (or (completing-read-multiple prompt table nil mustmatch)
                          (user-error "No answer given"))
                    (let ((answer (completing-read prompt table nil mustmatch)))
@@ -2521,7 +2577,7 @@ SESSIONS is a list of alists, as returned by `egent--provider-sessions'.")
     ('starting "starting")
     ('ready "idle")
     ('busy (if-let* ((block (car (-with-session-buffer session -pending-elicitations))))
-               (symbol-name (-block-type block))
+               (symbol-name (car block))
              "working"))
     ('dead "terminated")))
 

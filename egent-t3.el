@@ -630,15 +630,6 @@ MCP session, connect again and retry once, unless RETRIED."
     (_ (setf (alist-get id (-session-model-options session) nil nil #'equal)
              value))))
 
-(defun -configure (session)
-  "Apply the model selection of SESSION to its thread, if any.
-Return a futur."
-  (if-let* ((id (egent--session-id session)))
-      (-call "t3_thread_configure"
-                `((threadId . ,id)
-                  (modelSelection . ,(-model-selection session))))
-    (futur-done nil)))
-
 ;;; Timeline items
 
 (defun -item-state (item)
@@ -757,23 +748,27 @@ Return a futur of the thread's last read state, an alist with keys
 
 ;;; Questions
 
-(defun -ask (session question)
+(defun -ask (session request-id question)
   "Ask QUESTION, an alist from `t3_pending_request', in SESSION's buffer.
-Return a futur of the answer."
-  (let ((multiple (eq (alist-get 'multiSelect question) t)))
-    (futur-let* ((answer <- (egent--ask-question
-                             session
-                             `((name . ,(alist-get 'header question))
-                               (description . ,(alist-get 'question question))
-                               (options
-                                . ,(mapcar (lambda (o)
-                                             `((name . ,(alist-get 'label o))
-                                               (description . ,(alist-get 'description o))))
-                                           (alist-get 'options question)))
-                               (multiple . ,multiple)))))
-      (unless answer
-        (error "Question not answered"))
-      (if multiple (vconcat answer) answer))))
+REQUEST-ID is the id of the pending request.  Return a futur of the
+answer."
+  (futur-let*
+      ((multiple (eq (alist-get 'multiSelect question) t))
+       (answer <- (egent--with-session-buffer session
+                    (egent--register-elicitation
+                     (egent--insert-question-block
+                      `((id question ,request-id . ,(alist-get 'id question))
+                        (name . ,(alist-get 'header question))
+                        (description . ,(alist-get 'question question))
+                        (options
+                         . ,(mapcar (lambda (o)
+                                      `((name . ,(alist-get 'label o))
+                                        (description . ,(alist-get 'description o))))
+                                    (alist-get 'options question)))
+                        (multiple . ,multiple)))))))
+    (unless answer
+      (error "Question not answered"))
+    (if multiple (vconcat answer) answer)))
 
 (defun -answer-questions (session)
   "Ask the pending questions of SESSION's thread and send the answers.
@@ -792,7 +787,7 @@ Return a futur."
              (_ <- (named-let ask ((questions (append (alist-get 'questions request)
                                                       nil)))
                      (when questions
-                       (futur-let* ((answer <- (-ask session
+                       (futur-let* ((answer <- (-ask session (car ids)
                                                      (car questions))))
                          (puthash (alist-get 'id (car questions))
                                   answer answers)
@@ -1158,7 +1153,13 @@ Return a futur."
                               (alist-get 'values spec)
                               value)
                   value)))))
-        (futur-let* ((_ <- (-configure session)))
+        ;; Apply the model selection to the thread, if there is one.
+        (futur-let* ((id (egent--session-id session))
+                     (_ <- (when id
+                             (-call "t3_thread_configure"
+                                    `((threadId . ,id)
+                                      (modelSelection
+                                       . ,(-model-selection session)))))))
           (egent--refresh-session-menus session)
           nil))
     (t (futur-failed err))))

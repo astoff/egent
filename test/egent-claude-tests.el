@@ -84,9 +84,9 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (-send "hello")
     (should (string-match-p "Hello \\*world\\*" (-visible-text)))
-    (should (equal (alist-get 'text (egent--block-data (-block-of-type 'thought)))
-                   "Let me think."))
-    (should (equal (alist-get 'text (egent--block-data (-block-of-type 'message)))
+    (should (string-suffix-p "\nLet me think."
+                             (-block-text (-block-of-type 'thought))))
+    (should (equal (-block-text (-block-of-type 'message))
                    "Hello *world*"))
     (should (equal (egent--session-token-usage -session) '(15 . 200000)))
     (should (equal (egent--session-token-cost -session) '(0.25 . "USD")))
@@ -96,7 +96,7 @@ command to put in front of that, as for `:wrapper'."
   (-with-claude-session
     (-send "hello")
     ;; Streamed messages have the id the API gave them.
-    (should (equal (egent--block-id (-block-of-type 'message))
+    (should (equal (alist-get 'id (-block-of-type 'message))
                    '(message "msg_1" . 1)))
     (let* ((script-args nil)
            (fork-point

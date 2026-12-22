@@ -49,7 +49,12 @@ The agent's config options, a list of alists as sent in `configOptions'.")
   (auth-status nil :documentation "\
 The params of the latest `auth/status_update' notification, as sent.")
   (tool-calls (make-hash-table :test #'equal) :documentation "\
-Hash table from tool call ids to alists with their accumulated state."))
+Hash table from tool call ids to alists with their accumulated state.")
+  (chunk nil :documentation "\
+The message the latest chunks belong to, as a list (KIND ID CHUNKS), or
+nil if the next chunk starts a message.  CHUNKS is the list of the
+chunks so far, latest first, but only while starting, cf.
+`egent-acp--add-chunk'."))
 
 ;;; JSON-RPC
 
@@ -259,8 +264,7 @@ The result is a list of items, as in `egent--update-tool-call'."
 Then show the tool call.  Return the tool call id."
   (let* ((id (alist-get 'toolCallId update))
          (calls (-session-tool-calls session))
-         (state (gethash id calls))
-         (body-changed (null state)))
+         (state (gethash id calls)))
     (dolist (entry update)
       (pcase entry
         (`(,(or 'sessionUpdate 'toolCallId) . ,_))
@@ -268,12 +272,10 @@ Then show the tool call.  Return the tool call id."
          ;; Some agents, such as pi-acp, stream terminal output this way.
          (when-let* ((data (let-alist meta .terminal_output.data)))
            (setf (alist-get 'egent-terminal-output state)
-                 (concat (alist-get 'egent-terminal-output state) data))
-           (setq body-changed t)))
+                 (concat (alist-get 'egent-terminal-output state) data))))
         (`(,key . ,value)
          (when value
-           (setf (alist-get key state) value)
-           (when (eq key 'content) (setq body-changed t))))))
+           (setf (alist-get key state) value)))))
     (puthash id state calls)
     (let-alist state
       (egent--update-tool-call session id
@@ -281,8 +283,7 @@ Then show the tool call.  Return the tool call id."
                                  (kind . ,.kind)
                                  (status . ,.status)
                                  (files . ,(-tool-call-files state))
-                                 (content . ,(when body-changed
-                                               (-tool-call-content state))))))
+                                 (content . ,(-tool-call-content state)))))
     id))
 
 (defun -tool-call-files (state)
@@ -299,16 +300,52 @@ Then show the tool call.  Return the tool call id."
 
 ;;; Incoming messages
 
+(defun -end-message (session)
+  "End the message the latest chunks of SESSION belong to, if any.
+While starting, when the agent replays a saved session, this shows the
+message, which was accumulated."
+  (when-let* ((chunk (-session-chunk session)))
+    (setf (-session-chunk session) nil)
+    (when (eq (egent--session-status session) 'starting)
+      (pcase-let ((`(,kind ,id ,chunks) chunk))
+        (egent--update-message session id kind
+                               (string-join (nreverse chunks)) t)))))
+
+(defun -add-chunk (session kind text message-id)
+  "Handle TEXT, a chunk of a message of KIND, in SESSION.
+KIND is `message', `thought' or `user'.  MESSAGE-ID is the id the agent
+gave to the message, or nil.  A chunk continues the previous message if
+it is of the same kind and does not have another id.  While starting,
+which is when the agent replays a saved session, messages are shown
+whole, once they end.  Otherwise, they are shown as
+they come."
+  (let ((chunk (-session-chunk session)))
+    (unless (and chunk
+                 (eq (car chunk) kind)
+                 (or (null message-id) (equal message-id (cadr chunk))))
+      (-end-message session)
+      (setq chunk (list kind
+                        (or message-id (random cl-most-positive-float))
+                        nil))
+      (setf (-session-chunk session) chunk))
+    (if (eq (egent--session-status session) 'starting)
+        (push text (nth 2 chunk))
+      (egent--insert-chunk session kind text (cadr chunk)))))
+
 (defun -handle-update (session update)
   "Handle UPDATE, the update of a session/update notification for SESSION."
   (let-alist update
+    (unless (member .sessionUpdate '("agent_message_chunk"
+                                     "agent_thought_chunk"
+                                     "user_message_chunk"))
+      (-end-message session))
     (pcase .sessionUpdate
       ("agent_message_chunk"
-       (egent--insert-chunk session 'message (-content-text .content)))
+       (-add-chunk session 'message (-content-text .content) .messageId))
       ("agent_thought_chunk"
-       (egent--insert-chunk session 'thought (-content-text .content)))
+       (-add-chunk session 'thought (-content-text .content) .messageId))
       ("user_message_chunk"
-       (egent--insert-chunk session 'user (-content-text .content)))
+       (-add-chunk session 'user (-content-text .content) .messageId))
       ((or "tool_call" "tool_call_update")
        (-update-tool-call session update))
       ("plan"
@@ -401,12 +438,14 @@ Signal an error if the visiting buffer has unsaved changes."
                                   (gethash tool-call-id
                                            (-session-tool-calls session)))
                        "Tool call"))
-            (name <- (egent--request-permission
-                      session
-                      `((description . ,title)
-                        (options . ,(mapcar (lambda (o) `((name . ,(alist-get 'name o))))
-                                            .params.options)))
-                      tool-call-id)))
+            (block (egent--insert-permission-block
+                    `((id permission . ,id)
+                      (description . ,title)
+                      (options . ,(mapcar (lambda (o)
+                                            `((name . ,(alist-get 'name o))))
+                                          .params.options))
+                      (tool-call . ,tool-call-id))))
+            (name <- (egent--register-elicitation block)))
          (let ((option (and name
                             (seq-find (lambda (o)
                                         (equal (alist-get 'name o) name))
@@ -488,10 +527,9 @@ doesn't support setting titles."
                         (setf (egent--session-id session)
                               (alist-get 'sessionId new))))
                    (_ (-update-session-state session new))
-                   (_ <- (if (and (not resuming) title
-                                  (-session-supports-p session 'title))
-                             (egent--session-rename session title)
-                           (futur-done nil)))
+                   (_ <- (and (not resuming) title
+                              (-session-supports-p session 'title)
+                              (egent--session-rename session title)))
                    (_ <- (-configure session)))
         t))))
 
@@ -509,7 +547,7 @@ futur of the response."
                                  (expand-file-name
                                   (egent--session-directory session))))
                              (mcpServers . [])))))
-    (egent--with-session-buffer session (egent--finalize-last-block))
+    (-end-message session)
     result))
 
 (cl-defmethod egent--list-sessions ((_ (eql 'acp)) provider directory)
@@ -589,10 +627,12 @@ agent lists for the session."
 (cl-defmethod egent--session-send-message ((session -session) text)
   (when (egent--session-turn session)
     (user-error "This backend does not support steering"))
+  (-end-message session)
   (futur-let* ((result <- (-request
                            session "session/prompt"
                            `((sessionId . ,(egent--session-id session))
                              (prompt . [((type . "text") (text . ,text))])))))
+    (-end-message session)
     (alist-get 'stopReason result)))
 
 (cl-defmethod egent--session-cancel ((session -session))

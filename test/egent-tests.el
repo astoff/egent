@@ -100,6 +100,11 @@ This handles the constructs of `egent--header-line-format', since
   "Return the text of the header line of the current buffer."
   (-format-mode-line header-line-format))
 
+(defun -block-text (block)
+  "Return the text of BLOCK in the current buffer, without properties."
+  (buffer-substring-no-properties (alist-get 'position block)
+                                  (egent--block-end block)))
+
 (defun -block-of-type (type)
   "Return the last block of TYPE in the current buffer."
   (let ((pos (point-max))
@@ -107,7 +112,7 @@ This handles the constructs of `egent--header-line-format', since
     (while (and (not found) (> pos (point-min)))
       (setq pos (previous-single-property-change pos 'egent-block nil (point-min)))
       (let ((block (get-text-property pos 'egent-block)))
-        (when (and block (eq (egent--block-type block) type))
+        (when (and block (eq (car block) type))
           (setq found block))))
     found))
 
@@ -137,7 +142,7 @@ This handles the constructs of `egent--header-line-format', since
       (should (string-match-p "^Hello \\*world\\*$" text))
       (should (string-match-p "cost: 0\\.50 USD" (-header-line))))
     ;; Expand the thought.
-    (egent--toggle-block (-block-of-type 'thought))
+    (egent-toggle-block (-block-of-type 'thought))
     (should (string-match-p "Let me think\\." (-visible-text)))
     ;; Blocks are separated by blank lines and the prompt is last.
     (should (string-match-p "Hello \\*world\\*\n\nfake> \\'" (buffer-string)))))
@@ -199,8 +204,11 @@ This handles the constructs of `egent--header-line-format', since
   "Ask a question in SESSION, return the futur of the answer.
 DESCRIPTION is the question, OPTIONS the alists of the suggested answers,
 NAME a short label for the question; if MULTIPLE, several can be chosen."
-  (egent--ask-question session `((description . ,description) (name . ,name)
-                                 (options . ,options) (multiple . ,multiple))))
+  (egent--with-session-buffer session
+    (egent--register-elicitation
+     (egent--insert-question-block
+      `((id question . ,(gensym)) (description . ,description) (name . ,name)
+        (options . ,options) (multiple . ,multiple))))))
 
 (ert-deftest egent-question-layout ()
   (-with-session
@@ -788,8 +796,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                 (egent--expand-prompt nil))
               (should (= (length (-abbreviated-prompts)) 1))
               ;; Prompts that are blocks.
-              (egent--insert-chunk session 'user "a\nb\nc\nd\ne\nf")
-              (egent--finalize-last-block)
+              (egent--update-message session "u" 'user "a\nb\nc\nd\ne\nf" t)
               (should (member '("\nc\nd\ne\nf" . "[5 more lines]")
                               (-abbreviated-prompts)))))
         (kill-buffer buffer)))))
@@ -818,6 +825,22 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (should-not (get-text-property start 'face))
       (should-not (get-text-property start 'font-lock-face))
       (should (eq (get-text-property start 'egent-block) 'x)))))
+
+(ert-deftest egent-yank-has-no-buttons ()
+  ;; Buttons are overlays, so they don't come along when text is copied.
+  (with-temp-buffer
+    (egent-session-mode)
+    (let ((session (egent-acp--session-create :buffer (current-buffer))))
+      (egent--update-tool-call session "c1" '((title . "Read") (status . "completed")))
+      (let* ((start (alist-get 'position (gethash '(tool . "c1") egent--blocks)))
+             (string (buffer-substring start (+ start 6))))
+        (should (button-at start))
+        (goto-char (point-max))
+        (let ((yanked (point)))
+          (insert-for-yank string)
+          (should-not (button-at yanked))
+          (dolist (property '(button display category face))
+            (should-not (get-text-property yanked property))))))))
 
 (ert-deftest egent-list-sessions ()
   ;; The list is printed in futur continuations, which don't see `let'
@@ -1173,12 +1196,51 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
             (session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-tool-call session "c1" `((title . ,title) (status . "completed")))
         (let ((block (gethash '(tool . "c1") egent--blocks)))
-          (should (egent--block-hidden block))
+          (should (egent--block-hidden-p block))
           (should (string-search title (buffer-string)))
           (should-not (string-search "more" (-visible-text)))
           (should (string-search "xxxxxxxxxx" (-visible-text)))
-          (egent--toggle-block block)
+          (egent-toggle-block block)
           (should (string-search title (-visible-text))))))))
+
+(ert-deftest egent-toggle-changes-icon-in-place ()
+  (with-temp-buffer
+    (egent-session-mode)
+    (let ((egent-collapse-activity nil)
+          (session (egent-acp--session-create :buffer (current-buffer))))
+      (egent--update-tool-call session "c1" '((title . "Read") (status . "completed")))
+      (let* ((block (gethash '(tool . "c1") egent--blocks))
+             (start (alist-get 'position block))
+             (text (buffer-string))
+             (button (button-at start))
+             (open (button-get button 'display)))
+        (should-not (egent--block-hidden-p block))
+        (egent-toggle-block block)
+        (should (egent--block-hidden-p block))
+        (should-not (equal open (button-get button 'display)))
+        (should (equal text (buffer-string)))
+        (egent-toggle-block block)
+        (should-not (egent--block-hidden-p block))
+        (should (equal open (button-get button 'display)))
+        ;; The button does it too.
+        (goto-char start)
+        (push-button)
+        (should (egent--block-hidden-p block))))))
+
+(ert-deftest egent-redisplay-keeps-one-button ()
+  (with-temp-buffer
+    (egent-session-mode)
+    (let ((egent-collapse-activity t)
+          (session (egent-acp--session-create :buffer (current-buffer))))
+      (egent--update-tool-call session "c1" '((title . "Read") (status . "pending")))
+      (let ((block (gethash '(tool . "c1") egent--blocks)))
+        (dotimes (_ 3)
+          (egent--update-tool-call session "c1" '((status . "completed"))))
+        (should (= (length (seq-filter (lambda (ov) (overlay-get ov 'button))
+                                       (overlays-in (point-min) (point-max))))
+                   1))
+        ;; Redisplaying keeps the block collapsed.
+        (should (egent--block-hidden-p block))))))
 
 (ert-deftest egent-block-prefix ()
   ;; The first line of a block has only a `wrap-prefix', the others also
@@ -1208,7 +1270,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (egent-session-mode)
       (let* ((egent-collapse-activity setting)
              (session (egent-acp--session-create :buffer (current-buffer)))
-             (hidden (lambda (key) (egent--block-hidden
+             (hidden (lambda (key) (egent--block-hidden-p
                                     (gethash key egent--blocks)))))
         (egent--update-message session "t1" 'thought "Hmm" t)
         (egent--update-tool-call session "c1" '((title . "Read") (status . "completed")))
@@ -1268,13 +1330,12 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (undo-boundary)
       (insert "first")
       (undo-boundary)
-      (egent--insert-chunk session 'message "Hello ")
+      (egent--insert-chunk session 'message "Hello " "m")
       (goto-char (point-max))
       (insert " second")
       (undo-boundary)
-      (egent--insert-chunk session 'message "world")
-      (egent--finalize-last-block)
-      (let ((block (egent--last-block))
+      (egent--insert-chunk session 'message "world" "m")
+      (let ((block (egent--block-before egent--output-marker))
             (typed (lambda ()
                      (buffer-substring-no-properties
                       (marker-position egent--output-marker) (point-max)))))
@@ -1286,7 +1347,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
           (undo))
         (should-not (string-search "first" (funcall typed)))
         (should (equal (buffer-substring-no-properties
-                        (egent--block-start block) (egent--block-end block))
+                        (alist-get 'position block) (egent--block-end block))
                        "Hello world"))))))
 
 (ert-deftest egent-new-prompt-resets-undo ()
@@ -1310,7 +1371,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
     (egent-session-mode)
     (let ((session (egent-acp--session-create :buffer (current-buffer))))
       (buffer-disable-undo)
-      (egent--insert-chunk session 'message "Hello")
+      (egent--insert-chunk session 'message "Hello" "m")
       (should (eq buffer-undo-list t))
       (should (string-search "Hello" (buffer-string))))))
 
@@ -1331,8 +1392,8 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--update-message session "m" 'message
                                "some **bold** text\n\n---\nnot metadata: really\n" t)
-        (let* ((block (egent--last-block))
-               (start (egent--block-start block)))
+        (let* ((block (egent--block-before egent--output-marker))
+               (start (alist-get 'position block)))
           (should-not (invisible-p (+ start 5)))
           (jit-lock-fontify-now start (+ start 8))
           (should (invisible-p (+ start 5)))
@@ -1350,7 +1411,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
 (defun -rendering-of (block)
   "Return the characters of BLOCK with the properties of their rendering."
   (let (result)
-    (dolist (pos (number-sequence (egent--block-start block)
+    (dolist (pos (number-sequence (alist-get 'position block)
                                   (1- (egent--block-end block))))
       (push (list (char-after pos)
                   (and (get-text-property pos 'invisible) t)
@@ -1396,13 +1457,12 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
           (egent-session-mode)
           (let ((session (egent-acp--session-create :buffer (current-buffer))))
             (dotimes (i (length text))
-              (egent--insert-chunk session 'message (substring text i (1+ i)))
+              (egent--insert-chunk session 'message (substring text i (1+ i)) "m")
               (-redisplay))
-            (egent--finalize-last-block)
-            (let ((block (egent--last-block)))
+            (let ((block (egent--block-before egent--output-marker)))
               (setq streamed (-rendering-of block))
               (save-restriction
-                (narrow-to-region (egent--block-start block)
+                (narrow-to-region (alist-get 'position block)
                                   (egent--block-end block))
                 (should (equal (-visible-text)
                                (cadr case)))))))
@@ -1411,7 +1471,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
           (let ((session (egent-acp--session-create :buffer (current-buffer))))
             (egent--update-message session "m" 'message text t)
             (jit-lock-fontify-now)
-            (setq whole (-rendering-of (egent--last-block)))))
+            (setq whole (-rendering-of (egent--block-before egent--output-marker)))))
         (should (equal streamed whole))))))
 
 (ert-deftest egent-render-markdown-disabled ()
@@ -1466,9 +1526,9 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (jit-lock-fontify-now)
         (let ((block (gethash '(tool . "c1") egent--blocks)))
           (should (string-search "a bold word" (-visible-text)))
-          (egent--toggle-block block)
+          (egent-toggle-block block)
           (should-not (string-search "bold" (-visible-text)))
-          (egent--toggle-block block)
+          (egent-toggle-block block)
           (should (string-search "a bold word\nsecond line" (-visible-text)))
           (should-not (string-search "**" (-visible-text))))))))
 
@@ -1518,7 +1578,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
            `((title . ,(format "Tool %s" (car case))) (status . "completed")
              (content . ,(and (cadr case)
                               (list (list :type 'markdown :text (cadr case))))))))
-        (egent--insert-chunk session 'message "after")
+        (egent--insert-chunk session 'message "after" "m2")
         (dolist (rendered '(nil t))
           (when rendered (jit-lock-fontify-now))
           (dolist (id '("a" "b" "c"))
@@ -1527,7 +1587,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         ;; Expanded too, and the line break after the closing fence,
         ;; which the renderer hides, adds no blank line of its own.
         (let ((block (gethash '(tool . "b") egent--blocks)))
-          (egent--toggle-block block)
+          (egent-toggle-block block)
           (jit-lock-fontify-now)
           (should (equal (-separator-after block) "\n\n"))
           (should (invisible-p (1- (egent--block-end block)))))))))
@@ -1544,7 +1604,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (egent--update-message session "m" 'message
                                "Before\n\n```sh\nls -l\n```\n\nAfter" t)
         (jit-lock-fontify-now)
-        (let ((start (egent--block-start (egent--last-block))))
+        (let ((start (alist-get 'position (egent--block-before egent--output-marker))))
           (goto-char start)
           (search-forward "ls -l")
           (should (memq 'markdown-ts-code-block-markup-hidden
@@ -1572,7 +1632,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (egent-session-mode)
         (let ((session (egent-acp--session-create :buffer (current-buffer))))
           (dotimes (i (length text))
-            (egent--insert-chunk session 'message (substring text i (1+ i)))
+            (egent--insert-chunk session 'message (substring text i (1+ i)) "m")
             (-redisplay))
           (goto-char (point-min))
           (search-forward (cadr case))
@@ -1601,7 +1661,7 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
         (egent--update-message session "m2" 'message
                                "Intro\n\n```sh\necho hi\n```" t)
         (jit-lock-fontify-now)
-        (should (invisible-p (1- (egent--block-end (egent--last-block)))))))))
+        (should (invisible-p (1- (egent--block-end (egent--block-before egent--output-marker)))))))))
 
 (ert-deftest egent-render-markdown-parses-only-the-message ()
   ;; Regression test for slow streaming.  `font-lock-fontify-region'
@@ -1626,23 +1686,23 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
                                  t))
         (jit-lock-fontify-now)
         (egent--update-message session "m" 'message "Later **bold** text" t)
-        (let ((block (egent--last-block)))
+        (let ((block (egent--block-before egent--output-marker)))
           (advice-add 'treesit-font-lock-fontify-region :before
                       (lambda (&rest _)
                         (push (- (point-max) (point-min)) sizes))
                       '((name . egent-test-size)))
           (unwind-protect
               (progn
-                (jit-lock-fontify-now (egent--block-start block)
+                (jit-lock-fontify-now (alist-get 'position block)
                                       (egent--block-end block))
                 (should sizes)
                 ;; Only the message (and its line break) is parsed.
                 (should (<= (apply #'max sizes)
                             (- (egent--block-end block)
-                               (egent--block-start block)
+                               (alist-get 'position block)
                                -2)))
                 ;; And the earlier fence does not affect it.
-                (should (invisible-p (+ (egent--block-start block) 6))))
+                (should (invisible-p (+ (alist-get 'position block) 6))))
             (advice-remove 'treesit-font-lock-fontify-region 'egent-test-size)))))))
 
 (ert-deftest egent-render-markdown-forgets-inline-ranges ()
@@ -1657,10 +1717,11 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (egent-session-mode)
       (let ((session (egent-acp--session-create :buffer (current-buffer))))
         (egent--insert-chunk session 'message
-                             (apply #'concat (make-list 40 "Some **bold** text.\n\n")))
+                             (apply #'concat (make-list 40 "Some **bold** text.\n\n"))
+                             "m")
         (jit-lock-fontify-now)
         (let ((end (point-max)))
-          (egent--insert-chunk session 'message "More text")
+          (egent--insert-chunk session 'message "More text" "m")
           (jit-lock-fontify-now (- end 5) (point-max)))
         (with-current-buffer egent--markdown-buffer
           (should (<= (length (treesit-parser-included-ranges

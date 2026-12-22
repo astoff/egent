@@ -115,9 +115,6 @@ permission to futurs of the user's answer.")
   (tools (make-hash-table :test #'equal) :documentation "\
 Hash table from tool call ids to plists with keys :name, :input and
 :content, as known so far.")
-  (blocks (make-hash-table :test #'equal) :documentation "\
-Hash table from (PARENT . INDEX) to the content block of the message
-being streamed, a plist with keys :type and, for tool uses, :id.")
   (streamed (make-hash-table :test #'equal) :documentation "\
 Hash table of the ids of messages whose text was streamed.")
   (streaming nil :documentation "\
@@ -373,7 +370,10 @@ RESULT is the structured result of the tool, if known."
                                   (list :type (if (equal kind "think") 'markdown 'text)
                                         :text text))))))
         (egent--update-tool-call session .tool_use_id
-                                 `((status . ,(if failed "failed" "completed"))
+                                 `((title . ,(plist-get tool :title))
+                                   (kind . ,kind)
+                                   (status . ,(if failed "failed" "completed"))
+                                   (files . ,(-tool-files name (plist-get tool :input)))
                                    (content . ,(append (plist-get tool :content)
                                                        output))))))))
 
@@ -442,18 +442,17 @@ These carry the results of tool calls."
         (when cost (cons cost "USD")))
   (egent--refresh-session-menus session))
 
-(defun -streamed-id (session key)
-  "Return the id of the streamed content block KEY of SESSION.
-KEY is (PARENT . INDEX).  The id, like those of complete messages, is
-(MESSAGE . INDEX), but MESSAGE is the id of the API message, since the
-transcript entry is not known yet."
-  (cons (-session-streaming session) (cdr key)))
+(defun -streamed-id (session index)
+  "Return the id of the streamed content block INDEX of SESSION.
+The id, like those of complete messages, is (MESSAGE . INDEX), but
+MESSAGE is the id of the API message, since the transcript entry is not
+known yet."
+  (cons (-session-streaming session) index))
 
 (defun -handle-stream-event (session frame)
   "Handle FRAME, a streaming event of a message in SESSION."
   (let-alist frame
-    (let* ((parent .parent_tool_use_id)
-           (key (cons parent .event.index)))
+    (let ((parent .parent_tool_use_id))
       (pcase .event.type
         ("message_start"
          (puthash .event.message.id t (-session-streamed session))
@@ -461,27 +460,17 @@ transcript entry is not known yet."
            (setf (-session-streaming session) .event.message.id))
          (when (and .event.message.usage (null parent))
            (-note-usage session .event.message.usage)))
-        ("content_block_start"
-         (let-alist .event.content_block
-           (puthash key (list :type .type :id .id)
-                    (-session-blocks session))))
         ("content_block_delta"
-         (let ((block (gethash key (-session-blocks session))))
-           (let-alist .event.delta
-             (when (null parent)
-               (pcase (plist-get block :type)
-                 ("text" (when .text
-                           (egent--insert-chunk session 'message .text
-                                              (-streamed-id session key))))
-                 ("thinking" (unless (string-empty-p (or .thinking ""))
-                               (egent--insert-chunk session 'thought .thinking
-                                                     (-streamed-id session key)))))))))
-        ("content_block_stop"
-         (let ((block (gethash key (-session-blocks session))))
-           (remhash key (-session-blocks session))
-           (when (member (plist-get block :type) '("text" "thinking"))
-             (egent--with-session-buffer session
-               (egent--finalize-last-block)))))))))
+         (when (null parent)
+           (let ((id (-streamed-id session .event.index)))
+             (let-alist .event.delta
+               (pcase .type
+                 ("text_delta"
+                  (when .text
+                    (egent--insert-chunk session 'message .text id)))
+                 ("thinking_delta"
+                  (unless (string-empty-p (or .thinking ""))
+                    (egent--insert-chunk session 'thought .thinking id))))))))))))
 
 ;;; System messages
 
@@ -637,17 +626,19 @@ ID is the id of the control request."
                  (futur-done (nreverse answers))
                (let-alist (car questions)
                  (futur-let* ((answer
-                               <- (egent--ask-question
-                                   session
-                                   `((name . ,.header)
-                                     (description . ,.question)
-                                     (options
-                                      . ,(mapcar (lambda (o)
-                                                   (let-alist o
-                                                     `((name . ,.label)
-                                                       (description . ,.description))))
-                                                 .options))
-                                     (multiple . ,.multiSelect)))))
+                               <- (egent--with-session-buffer session
+                                    (egent--register-elicitation
+                                     (egent--insert-question-block
+                                      `((id question ,id . ,(length answers))
+                                        (name . ,.header)
+                                        (description . ,.question)
+                                        (options
+                                         . ,(mapcar (lambda (o)
+                                                      (let-alist o
+                                                        `((name . ,.label)
+                                                          (description . ,.description))))
+                                                    .options))
+                                        (multiple . ,.multiSelect)))))))
                    (if (null answer)
                        :cancelled
                      (ask (cdr questions)
@@ -689,11 +680,14 @@ ID is the id of the control request."
                                 (not .suppress_always_allow_rule))
                        (list (cons "allow_always" (-suggestion-name suggestions))))
                      (list '("deny" . "Deny"))))
-           (futur (egent--request-permission
-                   session
-                   `((description . ,title)
-                     (options . ,(mapcar (lambda (o) `((name . ,(cdr o)))) options)))
-                   .tool_use_id))
+           (futur (egent--with-session-buffer session
+                    (egent--register-elicitation
+                     (egent--insert-permission-block
+                      `((id permission . ,id)
+                        (description . ,title)
+                        (options . ,(mapcar (lambda (o) `((name . ,(cdr o))))
+                                            options))
+                        (tool-call . ,.tool_use_id))))))
            (_ (puthash id futur (-session-permissions session)))
            (name <- futur))
         (remhash id (-session-permissions session))
@@ -1035,7 +1029,7 @@ Return a futur that completes when done."
          (_ (setf (-session-mode session)
                   (alist-get 'current_permission_mode init)))
          (_ (egent--refresh-session-menus session))
-         (_ <- (if resuming (-replay session) (futur-done nil)))
+         (_ <- (and resuming (-replay session)))
          (_ <- (-configure session)))
       t)))
 
@@ -1097,8 +1091,7 @@ Return a futur that completes when done."
               messages)
       (egent--notice session "Could not find the saved history of this session."
                      'egent-error))
-    (egent--with-session-buffer session
-      (egent--finalize-last-block))))
+    nil))
 
 (cl-defmethod egent--list-sessions ((_ (eql 'claude)) provider directory)
   "List the sessions Claude Code saved in DIRECTORY, or all if nil.
@@ -1134,11 +1127,11 @@ original."
              (let ((block (or (get-text-property fork-point 'egent-block)
                               (egent--block-before (marker-position fork-point)))))
                (while (and block
-                           (not (and (memq (egent--block-type block)
+                           (not (and (memq (car block)
                                            '(user message))
-                                     (egent--block-id block))))
-                 (setq block (egent--block-before (egent--block-start block))))
-               (pcase (and block (egent--block-id block))
+                                     (alist-get 'id block))))
+                 (setq block (egent--block-before (alist-get 'position block))))
+               (pcase (and block (alist-get 'id block))
                  ((or `(user . ,(and (pred stringp) id))
                       `(message ,(and (pred stringp) id) . ,_))
                   id)
