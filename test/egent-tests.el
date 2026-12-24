@@ -480,40 +480,6 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
           (should (string-match-p "model: Smart" (-header-line))))
       (kill-buffer buffer))))
 
-(ert-deftest egent-read-file ()
-  (let* ((file (make-temp-file "egent-test" nil ".txt" "on disk\n"))
-         (visiting (find-file-noselect file)))
-    (unwind-protect
-        (progn
-          (with-current-buffer visiting
-            (erase-buffer)
-            (insert "in buffer\n"))
-          (-with-session
-            (-send (concat "read " file))
-            (should (string-match-p "Read: in buffer" (-visible-text)))
-            (-send "read /nonexistent/file")
-            (should (string-match-p "Read: error:" (-visible-text)))))
-      (with-current-buffer visiting (set-buffer-modified-p nil))
-      (kill-buffer visiting)
-      (delete-file file))))
-
-(ert-deftest egent-write-file ()
-  (let* ((file (make-temp-file "egent-test" nil ".txt" "old\n"))
-         (visiting (find-file-noselect file)))
-    (unwind-protect
-        (-with-session
-          (-send (concat "write " file))
-          (should (string-match-p "Write: ok" (-visible-text)))
-          (should (equal (with-current-buffer visiting (buffer-string))
-                         "written\n"))
-          ;; Unsaved changes are not overwritten.
-          (with-current-buffer visiting (insert "edit"))
-          (-send (concat "write " file))
-          (should (string-match-p "Write: error" (-visible-text))))
-      (with-current-buffer visiting (set-buffer-modified-p nil))
-      (kill-buffer visiting)
-      (delete-file file))))
-
 (ert-deftest egent-revert-touched-files ()
   (let* ((file (make-temp-file "egent-test" nil ".txt" "old\n"))
          (visiting (find-file-noselect file)))

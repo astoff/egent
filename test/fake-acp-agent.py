@@ -5,8 +5,6 @@ The behavior of a prompt turn depends on the first word of the prompt:
 
   hello        stream a thought and an agent message
   tool         update the plan, make a tool call that needs permission
-  read PATH    ask the client to read PATH and echo its contents
-  write PATH   ask the client to write "written" to PATH
   touch PATH   write "touched" to PATH directly, reporting a tool call
   slow         stream a message, then wait for session/cancel
   fail         answer the prompt with an error
@@ -120,13 +118,6 @@ def prompt(id, params):
         update(sessionUpdate="agent_message_chunk", content=text("Choice: " + choice))
         if cancelled:
             return respond(id, {"stopReason": "cancelled"})
-    elif command == "read":
-        reply = request("fs/read_text_file", {"sessionId": SESSION, "path": arg})
-        if "error" in reply:
-            content = "error: " + reply["error"]["message"]
-        else:
-            content = reply["result"]["content"]
-        update(sessionUpdate="agent_message_chunk", content=text("Read: " + content))
     elif command == "touch":
         # Edit the file behind the client's back, as some agents do.
         update(sessionUpdate="tool_call", toolCallId="call-2", title="Touch",
@@ -135,11 +126,6 @@ def prompt(id, params):
             f.write("touched\n")
         update(sessionUpdate="tool_call_update", toolCallId="call-2",
                status="completed")
-    elif command == "write":
-        reply = request("fs/write_text_file", {"sessionId": SESSION, "path": arg,
-                                               "content": "written\n"})
-        status = "error" if "error" in reply else "ok"
-        update(sessionUpdate="agent_message_chunk", content=text("Write: " + status))
     elif command == "slow":
         update(sessionUpdate="agent_message_chunk", content=text("Working..."))
         while not cancelled:

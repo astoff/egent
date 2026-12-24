@@ -206,7 +206,7 @@ is told about requests that were still pending."
   "Return the params of the initialize request."
   `((protocolVersion . ,-protocol-version)
     (clientInfo . ((name . "egent") (title . "Egent") (version . "0")))
-    (clientCapabilities . ((fs . ((readTextFile . t) (writeTextFile . t)))))))
+    (clientCapabilities . nil)))
 
 (defun -session-supports-p (session capability)
   "Return non-nil if the agent of SESSION has the session CAPABILITY.
@@ -392,40 +392,6 @@ they come."
       ("_auth/status_update")
       (_ (egent--log-warning "Unhandled notification: %S" notification)))))
 
-(defun -read-text-file (file &optional line limit)
-  "Return the contents of FILE, as shown in Emacs if it is visited.
-If LINE is non-nil, start at that line (counting from 1).  If LIMIT is
-non-nil, return at most that many lines."
-  (with-temp-buffer
-    (if-let* ((buffer (find-buffer-visiting file)))
-        (insert (with-current-buffer buffer
-                  (save-restriction
-                    (widen)
-                    (buffer-substring-no-properties (point-min) (point-max)))))
-      (insert-file-contents file))
-    (when (and line (> line 1))
-      (goto-char (point-min))
-      (forward-line (1- line))
-      (delete-region (point-min) (point)))
-    (when limit
-      (goto-char (point-min))
-      (forward-line limit)
-      (delete-region (point) (point-max)))
-    (buffer-string)))
-
-(defun -write-text-file (file content)
-  "Write CONTENT to FILE and update any buffer visiting it.
-Signal an error if the visiting buffer has unsaved changes."
-  (let ((buffer (find-buffer-visiting file)))
-    (when (and buffer (buffer-modified-p buffer))
-      (error "%s has unsaved changes in Emacs" file))
-    (make-directory (file-name-directory (expand-file-name file)) t)
-    (let ((coding-system-for-write 'utf-8))
-      (write-region content nil file nil 'silent))
-    (when buffer
-      (with-current-buffer buffer
-        (revert-buffer t t t)))))
-
 (defun -handle-request (session request)
   "Handle an incoming REQUEST from the agent of SESSION."
   (let-alist request
@@ -456,22 +422,6 @@ Signal an error if the visiting buffer has unsaved changes."
                                          (optionId . ,(alist-get 'optionId option)))
                                      '((outcome . "cancelled")))))))
          nil))
-      ("fs/read_text_file"
-       (condition-case err
-           (-respond session .id
-                         `((content . ,(-read-text-file .params.path
-                                                        .params.line
-                                                        .params.limit))))
-         (t (-respond session .id nil
-                      `((code . -32002)
-                        (message . ,(error-message-string err)))))))
-      ("fs/write_text_file"
-       (condition-case err
-           (progn (-write-text-file .params.path .params.content)
-                  (-respond session .id nil))
-         (t (-respond session .id nil
-                      `((code . -32603)
-                        (message . ,(error-message-string err)))))))
       (_
        (-respond session .id nil
                      `((code . -32601)
