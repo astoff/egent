@@ -6,7 +6,12 @@ The behavior of a turn depends on the first word of the prompt:
   hello    stream a thought and a message
   tool     use the Edit tool, which needs permission
   ask      use the AskUserQuestion tool
-  slow     stream a message, then wait for an interrupt
+  slow     stream a message, then wait for an interrupt; steering
+           messages wait in the queue
+  work     stream a message, then wait for a steering message, which
+           joins the turn
+  late     stream a message, then wait for a steering message, which
+           comes too late for the turn and starts the next one
   fail     end the turn with an error result
   die      exit immediately
   anything echo the prompt
@@ -14,6 +19,7 @@ The behavior of a turn depends on the first word of the prompt:
 
 import json
 import sys
+import time
 
 TITLE_CALLS = []
 SESSION = "fake-claude-session"
@@ -21,6 +27,8 @@ if "--resume" in sys.argv:
     SESSION = sys.argv[sys.argv.index("--resume") + 1]
 mode = "default"
 msg_count = 0
+# User messages that arrived during a turn and wait for the next one.
+queued = []
 
 
 def send(obj):
@@ -31,6 +39,34 @@ def send(obj):
 def read():
     line = sys.stdin.readline()
     return json.loads(line) if line else None
+
+
+def lifecycle(msg, state):
+    if msg.get("uuid") is not None:
+        send({"type": "command_lifecycle", "command_uuid": msg["uuid"],
+              "state": state, "session_id": SESSION})
+
+
+def enqueue(msg):
+    sys.stderr.write("steered=%s priority=%s uuid=%s\n"
+                     % (msg["message"]["content"], msg.get("priority"),
+                        msg.get("uuid") is not None))
+    lifecycle(msg, "queued")
+    queued.append(msg)
+
+
+def wait_for_steering():
+    """Return the next user message, or None after an interrupt."""
+    while True:
+        msg = read()
+        if msg is None:
+            sys.exit(0)
+        if msg["type"] == "user":
+            enqueue(msg)
+            return msg
+        if handle_control(msg) == "interrupt":
+            result("error_during_execution", True)
+            return None
 
 
 def control_ok(req_id, response=None):
@@ -153,7 +189,15 @@ def handle_control(msg):
         control_ok(rid, {"title": None if len(TITLE_CALLS) == 1
                          else "Generated title"})
     elif sub == "interrupt":
-        control_ok(rid, {"still_queued": []})
+        if req.get("cancel_queued"):
+            cancelled = [m["uuid"] for m in queued if m.get("uuid")]
+            for m in queued:
+                lifecycle(m, "cancelled")
+            queued.clear()
+            control_ok(rid, {"still_queued": [], "cancelled": cancelled})
+        else:
+            control_ok(rid, {"still_queued": [m["uuid"] for m in queued
+                                              if m.get("uuid")]})
         return "interrupt"
     else:
         send({"type": "control_response",
@@ -193,6 +237,7 @@ def turn(prompt):
             tool_result("t1", answer["message"], is_error=True)
             if answer.get("interrupt"):
                 result("error_during_execution", True)
+                return "cancelled"
             else:
                 mid = start_message()
                 text_block(mid, 0, ["Denied."])
@@ -215,22 +260,38 @@ def turn(prompt):
             result("success", True, "rejected")
     elif word == "slow":
         text_block(mid, 0, ["Working"])
-        while True:
-            msg = read()
-            if msg is None:
-                sys.exit(0)
-            if msg["type"] == "user":
-                sys.stderr.write("steered=%s priority=%s\n"
-                                 % (msg["message"]["content"],
-                                    msg.get("priority")))
-            elif handle_control(msg) == "interrupt":
-                result("error_during_execution", True)
-                return
+        while wait_for_steering():
+            pass
+        return "cancelled"
+    elif word == "work":
+        text_block(mid, 0, ["Working"])
+        steering = wait_for_steering()
+        if steering is None:
+            return "cancelled"
+        # The message joins the turn, after a tool call.
+        queued.remove(steering)
+        lifecycle(steering, "started")
+        mid = start_message()
+        text_block(mid, 0, ["Steered: " + steering["message"]["content"]])
+        lifecycle(steering, "completed")
+        result()
+    elif word == "late":
+        text_block(mid, 0, ["Working"])
+        if wait_for_steering() is None:
+            return "cancelled"
+        # The message is left for the next turn.
+        result()
     elif word == "fail":
         result("success", True, "Boom")
     else:
         text_block(mid, 0, ["You said: " + prompt])
         result()
+
+
+def run(msg):
+    lifecycle(msg, "started")
+    outcome = turn(msg["message"]["content"])
+    lifecycle(msg, "cancelled" if outcome == "cancelled" else "completed")
 
 
 def main():
@@ -241,7 +302,13 @@ def main():
         if handle_control(msg):
             continue
         if msg["type"] == "user":
-            turn(msg["message"]["content"])
+            lifecycle(msg, "queued")
+            run(msg)
+            # Messages that arrived during the turn start the next ones,
+            # after a pause in which the client can look at its state.
+            while queued:
+                time.sleep(0.3)
+                run(queued.pop(0))
 
 
 main()

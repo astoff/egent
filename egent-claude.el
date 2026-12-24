@@ -92,6 +92,20 @@ sandbox (the environment variable IS_SANDBOX is set).  Providers can
 override this with the `:allow-bypass' property."
   :type 'boolean)
 
+(defcustom egent-claude-steering-style 'next
+  "How Claude Code takes in steering messages.
+A steering message is a prompt sent with `egent-send-immediately' while
+the agent is working.  The value can be:
+
+next: Claude Code gives the message to the model after the current step,
+  as between two tool calls.  If the model ends its reply without
+  another step, the message starts a new turn right away.
+
+now: Claude Code stops the model in the middle of its reply, or after
+  the running tool call, and starts over with the message."
+  :type '(choice (const :tag "After the current step" next)
+                 (const :tag "Interrupt the reply and send right away" now)))
+
 (defun -allow-bypass-p (session)
   "Return non-nil if SESSION can switch to the mode `bypassPermissions'."
   (let ((config (cdr (egent--session-provider session))))
@@ -108,7 +122,9 @@ override this with the `:allow-bypass' property."
   (process nil :documentation "The Claude Code process.")
   (requests (make-hash-table :test #'equal) :documentation "\
 Hash table from ids of control requests we sent to futurs of the response.")
-  (request-count 0 :documentation "Number of control requests sent.")
+  (waiting nil :documentation "\
+List of UUIDs of the user messages of the current turn that Claude Code
+didn't take in yet.")
   (permissions (make-hash-table :test #'equal) :documentation "\
 Hash table from ids of control requests from Claude Code asking for
 permission to futurs of the user's answer.")
@@ -181,7 +197,7 @@ properties of the request.  Return a futur of the response."
   (futur-new
    (lambda (futur)
      (condition-case err
-         (let ((id (format "egent-%d" (incf (-session-request-count session)))))
+         (let ((id (-uuid)))
            (puthash id futur (-session-requests session))
            (-send session
                   `((type . "control_request")
@@ -212,6 +228,15 @@ RESPONSE is an alist, or the string describing an error."
     (t (egent--log-error "Could not respond to request %s: %S" id err))))
 
 ;;; Helpers
+
+(defun -uuid ()
+  "Return a random UUID, a string."
+  (format "%08x-%04x-4%03x-%04x-%012x"
+          (random #x100000000)
+          (random #x10000)
+          (random #x1000)
+          (logior #x8000 (random #x4000))
+          (random #x1000000000000)))
 
 (defun -text (content)
   "Return the text of CONTENT, a string or a sequence of content blocks."
@@ -500,58 +525,31 @@ known yet."
 
 ;;; Turns
 
-(defun -generate-title (session)
-  "Ask Claude Code for a title for SESSION, unless it has one.
-Claude Code stores the title in the saved session.  It doesn't always
-generate one by itself, and may fail to, so we try again after every turn
-as long as there is no title, up to the number of attempts in the slot
-`title-attempts'.  Claude Code titles the text it is given as the
-description, so we pass it the latest prompts."
-  (when (and (not (egent--session-title session))
-             (plusp (-session-title-attempts session)))
-    (futur-let*
-        ((prompts (egent--with-session-buffer session
-                    ;; Collect up to 10 previous prompts, truncated to
-                    ;; up to 500 characters.
-                    (save-excursion
-                      (let* ((proc (get-buffer-process (current-buffer)))
-                             (pmark (process-mark proc))
-                             (prompts nil))
-                        (goto-char pmark)
-                        (while-let (((length< prompts 10))
-                                    (match (text-property-search-backward
-                                            'egent-prompt t t)))
-                          ;; The prompt at the end is the one being typed.
-                          (unless (>= (prop-match-end match) pmark)
-                            (let* ((start (prop-match-end match))
-                                   (end (next-single-property-change
-                                         start 'field nil pmark))
-                                   (text (string-trim
-                                          (buffer-substring-no-properties
-                                           start (min end (+ start 500))))))
-                              (unless (string-empty-p text)
-                                (push text prompts)))))
-                        prompts))))
-         (left (prog1 (1- (-session-title-attempts session))
-                 (setf (-session-title-attempts session) -1)))
-         (response <- (-control session "generate_session_title"
-                                :description (string-join prompts "\n\n")
-                                :persist t)))
-      :on-error (lambda (err)
-                  (setf (-session-title-attempts session) left)
-                  (egent--log-error "Generating the title failed: %s"
-                    (error-message-string err)))
-      (setf (-session-title-attempts session) left)
-      (when-let* ((title (alist-get 'title response)))
-        (egent--update-title session title)))))
+;; A turn of Egent can span several turns of Claude Code, each ending
+;; with a result message.  A steering message joins the running turn of
+;; Claude Code if that has a tool call left, and otherwise starts the next
+;; one.  The `command_lifecycle' messages, which Claude Code sends for each
+;; user message that has a uuid, tell which: a result ends our turn if
+;; Claude Code took in all its user messages, and so no other turn of
+;; Claude Code follows for them.
+
+(defun -handle-lifecycle (session frame)
+  "Handle FRAME, a message about the fate of a user message of SESSION."
+  (let-alist frame
+    (unless (equal .state "queued")
+      (setf (-session-waiting session)
+            (delete .command_uuid (-session-waiting session))))))
 
 (defun -finish-turn (session frame)
-  "Complete the current turn of SESSION as FRAME, a result message, says."
+  "Complete the current turn of SESSION as FRAME, a result message, says.
+Unless Claude Code is still to take in user messages of the turn, which
+it does in a turn of its own that ends with another result."
   (let-alist frame
     (when-let* ((window (alist-get 'contextWindow (cdar .modelUsage))))
       (setf (-session-context-window session) window))
     (-show-usage session .total_cost_usd)
-    (when-let* ((futur (-session-turn-futur session)))
+    (when-let* (((null (-session-waiting session)))
+                (futur (-session-turn-futur session)))
       (setf (-session-turn-futur session) nil)
       (let ((cancelling (-session-cancelling session)))
         (setf (-session-cancelling session) nil)
@@ -731,6 +729,7 @@ ID is the id of the control request."
       ("user" (-handle-user session frame))
       ("system" (-handle-system session frame))
       ("result" (-finish-turn session frame))
+      ("command_lifecycle" (-handle-lifecycle session frame))
       ("control_request" (-handle-control-request session frame))
       ("control_response" (-handle-control-response session frame))
       ("control_cancel_request"
@@ -950,7 +949,8 @@ is told about requests that were still pending."
                                   (point-max)))))))
     (let ((closed (eq (egent--session-status session) 'dead)))
       (when-let* ((futur (-session-turn-futur session)))
-        (setf (-session-turn-futur session) nil)
+        (setf (-session-turn-futur session) nil
+              (-session-waiting session) nil)
         (unless closed
           (futur-deliver-failure futur (list 'error "Claude Code terminated"))))
       (unless closed
@@ -963,6 +963,51 @@ is told about requests that were still pending."
                               (concat (string-trim event) ": " stderr)))))
 
 ;;; Session state
+
+(defun -generate-title (session)
+  "Ask Claude Code for a title for SESSION, unless it has one.
+Claude Code stores the title in the saved session.  It doesn't always
+generate one by itself, and may fail to, so we try again after every turn
+as long as there is no title, up to the number of attempts in the slot
+`title-attempts'.  Claude Code titles the text it is given as the
+description, so we pass it the latest prompts."
+  (when (and (not (egent--session-title session))
+             (plusp (-session-title-attempts session)))
+    (futur-let*
+        ((prompts (egent--with-session-buffer session
+                    ;; Collect up to 10 previous prompts, truncated to
+                    ;; up to 500 characters.
+                    (save-excursion
+                      (let* ((proc (get-buffer-process (current-buffer)))
+                             (pmark (process-mark proc))
+                             (prompts nil))
+                        (goto-char pmark)
+                        (while-let (((length< prompts 10))
+                                    (match (text-property-search-backward
+                                            'egent-prompt t t)))
+                          ;; The prompt at the end is the one being typed.
+                          (unless (>= (prop-match-end match) pmark)
+                            (let* ((start (prop-match-end match))
+                                   (end (next-single-property-change
+                                         start 'field nil pmark))
+                                   (text (string-trim
+                                          (buffer-substring-no-properties
+                                           start (min end (+ start 500))))))
+                              (unless (string-empty-p text)
+                                (push text prompts)))))
+                        prompts))))
+         (left (prog1 (1- (-session-title-attempts session))
+                 (setf (-session-title-attempts session) -1)))
+         (response <- (-control session "generate_session_title"
+                                :description (string-join prompts "\n\n")
+                                :persist t)))
+      :on-error (lambda (err)
+                  (setf (-session-title-attempts session) left)
+                  (egent--log-error "Generating the title failed: %s"
+                    (error-message-string err)))
+      (setf (-session-title-attempts session) left)
+      (when-let* ((title (alist-get 'title response)))
+        (egent--update-title session title)))))
 
 (defun -model-info (session value)
   "Return what Claude Code reported about the model VALUE in SESSION, or nil."
@@ -1142,18 +1187,33 @@ original."
 
 ;;; Backend protocol
 
+(defun -send-user-message (session text &optional priority)
+  "Send TEXT to Claude Code as a user message of the current turn of SESSION.
+PRIORITY, if non-nil, is the priority of the message, a string.  The
+message gets a uuid, and the turn lasts at least until Claude Code takes
+it in, see `-handle-lifecycle'."
+  (let ((uuid (-uuid))
+        (prio (pcase priority
+                ('next '((priority . "next")))
+                ('now '((priority . "now"))))))
+    (push uuid (-session-waiting session))
+    (condition-case err
+        (-send session `((type . "user") (uuid . ,uuid) ,@prio
+                         (message (role . "user") (content . ,text))))
+      (t (setf (-session-waiting session)
+               (delete uuid (-session-waiting session)))
+         (signal (car err) (cdr err))))))
+
 (cl-defmethod egent--session-send-message ((session -session) text)
   (if (egent--session-turn session)
-      (-send session `((type . "user")
-                       (priority . "now")
-                       (message (role . "user") (content . ,text))))
+      (-send-user-message session text egent-claude-steering-style)
     (futur-new
      (lambda (futur)
        (setf (-session-turn-futur session) futur
-             (-session-cancelling session) nil)
+             (-session-cancelling session) nil
+             (-session-waiting session) nil)
        (condition-case err
-           (-send session `((type . "user")
-                            (message (role . "user") (content . ,text))))
+           (-send-user-message session text)
          (t (setf (-session-turn-futur session) nil)
             (futur-deliver-failure futur err)))
        nil))))
@@ -1161,7 +1221,9 @@ original."
 (cl-defmethod egent--session-cancel ((session -session))
   (when (-session-turn-futur session)
     (setf (-session-cancelling session) t)
-    (futur-bind (-control session "interrupt")
+    ;; Also discard the steering messages Claude Code didn't take in yet,
+    ;; which would otherwise start a new turn.
+    (futur-bind (-control session "interrupt" :cancel_queued t)
                 #'ignore
                 (lambda (err)
                   (egent--report-failure session "Interrupting" err)))))

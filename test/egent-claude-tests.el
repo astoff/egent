@@ -304,18 +304,85 @@ command to put in front of that, as for `:wrapper'."
     (should-not (string-match-p "thinking=" (-stderr)))
     (should-not (egent-claude--session-thinking-display -session))))
 
+(defun -steer (text)
+  "Type TEXT at the prompt and send it right away, as a steering message."
+  (goto-char (point-max))
+  (insert text)
+  (egent-send-immediately))
+
 (ert-deftest egent-claude-steer ()
   (-with-claude-session
     (-send "slow" t)
     (-wait (lambda () (string-match-p "Working" (buffer-string))))
-    (goto-char (point-max))
-    (insert "now")
-    (egent-send-immediately)
-    ;; The text is sent right away, with priority, and is not queued.
-    (-wait (lambda () (string-match-p "steered=now priority=now" (-stderr))))
+    (-steer "now")
+    ;; The text is sent right away, to join the turn, and is not queued.
+    (-wait (lambda () (string-match-p "steered=now priority=next uuid=True"
+                                      (-stderr))))
     (should-not (egent--session-queue -session))
     (comint-interrupt-subjob)
     (-wait #'-idle-p)))
+
+(ert-deftest egent-claude-steer-joins-turn ()
+  (-with-claude-session
+    (-send "work" t)
+    (-wait (lambda () (string-match-p "Working" (buffer-string))))
+    (-send "after" t)
+    (-steer "this")
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "Steered: this\\(.\\|\n\\)*You said: after" text))
+      (should-not (string-match-p "Prompt turn ended" text)))
+    ;; The queued prompt waited for the end of the turn.
+    (should-not (string-match-p "steered=after" (-stderr)))))
+
+(ert-deftest egent-claude-steer-next-turn ()
+  "A steering message that misses the turn of Claude Code starts the next.
+The turn lasts until that one ends."
+  (-with-claude-session
+    (-send "late" t)
+    (-wait (lambda () (string-match-p "Working" (buffer-string))))
+    (-send "after" t)
+    (-steer "this")
+    ;; After the first result, which reports the cost, the turn goes on.
+    (-wait (lambda () (egent--session-token-cost -session)))
+    (should (egent--session-turn -session))
+    (should (equal (mapcar #'cdr (egent--session-queue -session)) '("after")))
+    (-wait #'-idle-p)
+    (let ((text (-visible-text)))
+      (should (string-match-p "You said: this\\(.\\|\n\\)*You said: after" text))
+      (should-not (string-match-p "Prompt turn ended" text)))
+    (should-not (string-match-p "steered=after" (-stderr)))))
+
+(ert-deftest egent-claude-steer-now ()
+  "With the steering style `now', the message goes with priority \"now\".
+Claude Code then ends its turn and starts a new one with the message,
+as the fake one does with the prompt \"late\"."
+  (let ((egent-claude-steering-style 'now))
+    (-with-claude-session
+      (-send "late" t)
+      (-wait (lambda () (string-match-p "Working" (buffer-string))))
+      (-steer "this")
+      (-wait #'-idle-p)
+      (should (string-match-p "steered=this priority=now uuid=True" (-stderr)))
+      (let ((text (-visible-text)))
+        (should (string-match-p "You said: this" text))
+        (should-not (string-match-p "Prompt turn ended" text))))))
+
+(ert-deftest egent-claude-cancel-steering ()
+  "Cancelling a turn discards the steering messages Claude Code holds."
+  (-with-claude-session
+    (-send "slow" t)
+    (-wait (lambda () (string-match-p "Working" (buffer-string))))
+    (-steer "this")
+    (-wait (lambda () (string-match-p "steered=this" (-stderr))))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)
+    ;; The fake Claude Code would start the next turn after 0.3 seconds.
+    (accept-process-output nil 0.6)
+    (let ((text (-visible-text)))
+      (should (string-match-p "Cancelled\\." text))
+      (should-not (string-match-p "You said: this" text)))
+    (should (eq (egent--session-status -session) 'ready))))
 
 (ert-deftest egent-claude-steer-queue ()
   (-with-claude-session
