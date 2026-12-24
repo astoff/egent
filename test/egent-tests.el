@@ -384,6 +384,31 @@ NAME a short label for the question; if MULTIPLE, several can be chosen."
       (should-not (string-match-p "Echo: one" text))
       (should (string-match-p "Echo: two" text)))))
 
+(defun -context-menu-labels (position)
+  "Return the labels of the session context menu for a click at POSITION."
+  ;; No redisplay in batch mode, so `posn-at-point' doesn't work.
+  (set-window-buffer nil (current-buffer))
+  (let ((menu (egent--session-context-menu
+               (make-sparse-keymap)
+               `(mouse-3 (,(selected-window) ,position (0 . 0) 0)))))
+    (delq nil (mapcar (lambda (binding)
+                        (pcase binding
+                          (`(,_ menu-item ,(and (pred stringp) label) . ,_)
+                           label)))
+                      (cdr menu)))))
+
+(ert-deftest egent-queued-prompt-context-menu ()
+  (-with-session
+    (-slow)
+    (-send "one" t)
+    (let ((m1 (car (nth 0 (egent--session-queue -session)))))
+      (should (equal (-context-menu-labels (1+ m1))
+                     '("Queued Prompt" "Send Immediately" "Cancel")))
+      (should (= (point) (1+ m1)))
+      (should-not (-context-menu-labels (point-max))))
+    (comint-interrupt-subjob)
+    (-wait #'-idle-p)))
+
 (ert-deftest egent-clear-queue-all ()
   (-with-session
     (-slow)

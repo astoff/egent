@@ -2265,6 +2265,7 @@ it instead.
   (setq mode-line-process '(:eval (-mode-line-process)))
   (add-hook 'interrupt-process-functions #'-interrupt-process -90 t)
   (add-hook 'kill-buffer-hook #'-kill-buffer-hook nil t)
+  (add-hook 'context-menu-functions #'-session-context-menu nil t)
   ;; As in ielm, a dummy process provides the process mark and the
   ;; machinery behind `comint-send-input'.  The actual communication
   ;; happens elsewhere.
@@ -2340,6 +2341,21 @@ agent right away, as steering prompts."
     (message "%s %s queued prompt%s" (if arg "Sent" "Discarded")
              (length queue) (if (length= queue 1) "" "s"))
     (-refresh-menus session)))
+
+(defun -session-context-menu (menu click)
+  "Context menu for the queued prompt at CLICK in a session buffer.
+MENU and CLICK are as expected of a member of `context-menu-functions'."
+  (mouse-set-point click)
+  (when (and -session (-queued-entry-at-point))
+    (dolist (item '(["Queued Prompt" nil :active nil]
+                    ["Send Immediately" (egent-clear-queue t)
+                     :keys "\\[universal-argument] \\[egent-clear-queue]"
+                     :help "Send this prompt to the agent right away (steering)"]
+                    ["Cancel" egent-clear-queue
+                     :help "Remove this prompt from the queue"]
+                    "--"))
+      (easy-menu-add-item menu nil item)))
+  menu)
 
 (defun egent-send-immediately ()
   "Steer the agent by sending a prompt right away.
